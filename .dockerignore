@@ -1,4 +1,5 @@
 ckpt/
+.higgs/
 output/
 .tmp/
 *.pt
