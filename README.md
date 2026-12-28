@@ -5,8 +5,9 @@
 # MAGI-2
 
 MAGI-2 is an audio-video generation model: from a text prompt, optionally with a first-frame image or reference
-images / videos / audio, it generates a 540p or 720p video at 25 or 12.5 fps together with its sound. This repository
-is its inference code, in plain PyTorch with FlashAttention.
+images / videos / audio, it generates a 540p or 720p video at 25 or 12.5 fps together with its sound.
+Higgsfield AI’s fork of [SandAI’s MAGI-2 inference code](https://github.com/SandAI-org/MAGI-2) adds MXFP8 attention
+and fused kernels for mixture-of-experts layers.
 
 ## Requirements
 
