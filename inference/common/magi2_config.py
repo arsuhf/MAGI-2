@@ -121,10 +121,8 @@ class EvaluationConfig(_PathsModel):
     # Request defaults.
     seed: int = 42
 
-    # "turbo": the distilled Turbo-VAED decoder; "wan": the Wan2.2 VAE's own decoder (slower).
-    video_decoder: Literal["turbo", "wan"] = "turbo"
-    # Keep the text encoder on the host and move it to the GPU only while it encodes a request.
-    offload_text_encoder: bool = True
+    # "wan": the Wan2.2 VAE's own decoder; "turbo": the distilled Turbo-VAED decoder, loaded only when chosen.
+    video_decoder: Literal["turbo", "wan"] = "wan"
 
     model_path: str = "${MAGI2_CKPT_ROOT}/base"
     vae_model_path: str = "${MAGI2_CKPT_ROOT}/vae/Wan2.2_VAE.pth"

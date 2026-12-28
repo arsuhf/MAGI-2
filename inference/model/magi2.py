@@ -19,16 +19,28 @@ parallel). Parameter names follow the released checkpoints.
 
 from __future__ import annotations
 
+import atexit
+import functools
 import math
 from typing import Optional
 
 import torch
 import torch.nn.functional as F
-from flash_attn import flash_attn_func
+from flash_attn.cute import flash_attn_func
+from quack.activation import swiglu_oai
+from quack.epilogue.frontend import gemm_epilogue
+from quack.epilogue.math import unpack
+from quack.epilogue.ops import TileStore
+from quack.gemm_interface import gemm as quack_gemm
 from torch import nn
 
 from inference.common.magi2_config import ModelConfig, MoEConfig
 from inference.infra import parallel
+from inference.model.mhc import tile_pre, tile_post
+from inference.model.sdpa_mxfp8 import CudnnMxfp8Sdpa, quantize_qkv
+
+# The compiled helpers see a new shape per modality split and clip length; past the limit (8) they run eagerly.
+torch._dynamo.config.recompile_limit = 64
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
@@ -51,6 +63,7 @@ class ForwardContext:
         self.valid = valid
 
 
+@torch.compile
 def rms_norm(
     x: torch.Tensor, weight: Optional[torch.Tensor], sizes: list[int], eps: float, out_dtype: torch.dtype
 ) -> torch.Tensor:
@@ -95,6 +108,37 @@ class GroupedLinear(nn.Module):
                 torch.mm(rows, weight[i].t(), out=out_rows)
         return out
 
+@functools.lru_cache(maxsize=64)
+def _cu_seqlens(sizes: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    """[0, sizes[0], sizes[0] + sizes[1], ...] int32 on ``device`` (cached: the sizes repeat every layer and step)."""
+    cu = torch.zeros(len(sizes) + 1, dtype=torch.int32)
+    cu[1:] = torch.tensor(sizes, dtype=torch.int32).cumsum(0)
+    return cu.to(device)
+
+
+class QuackGroupedGemm(GroupedLinear):
+    """:class:`GroupedLinear` on Quack GEMMs: one varlen grouped GEMM over the modality-sorted rows instead of one
+    GEMM per modality. fp32 weights run as TF32."""
+
+    def forward(self, x: torch.Tensor, sizes: Optional[list[int]] = None) -> torch.Tensor:
+        if self.num_modality == 1:
+            return quack_gemm(x, self.weight.t(), tuned=False)
+        weight = self.weight.view(self.num_modality, self.out_features, self.in_features).transpose(1, 2)
+        return quack_gemm(x, weight, cu_seqlens_m=_cu_seqlens(tuple(sizes), x.device), tuned=False)
+
+
+@gemm_epilogue(outputs=(TileStore("postact", elems_per_acc=0.5),), mode="acc_pair")
+def _swiglu7_epilogue(acc):
+    """:func:`swiglu7_pair` of [gate, up] accumulator pairs (adjacent N columns), from the fp32 accumulators."""
+    gate, up = unpack(acc)
+    return {"postact": swiglu_oai(gate, up, 1.702, 7.0)}
+
+
+def interleave_gate_up(w: torch.Tensor) -> torch.Tensor:
+    """[..., 2f, d] gate rows then up rows -> rows g0, u0, g1, u1, ... (the pairing :func:`_swiglu7_epilogue` reads)."""
+    two_f, d = w.shape[-2:]
+    return w.unflatten(-2, (2, two_f // 2)).transpose(-3, -2).reshape(w.shape)
+
 
 def swiglu7_pair(gate: torch.Tensor, linear: torch.Tensor) -> torch.Tensor:
     """Clamped SwiGLU, in fp32."""
@@ -102,11 +146,13 @@ def swiglu7_pair(gate: torch.Tensor, linear: torch.Tensor) -> torch.Tensor:
     return gate * torch.sigmoid(1.702 * gate) * (linear + 1)
 
 
+@torch.compile
 def swiglu7(x: torch.Tensor) -> torch.Tensor:
     """:func:`swiglu7_pair` of [gate | linear] features."""
     return swiglu7_pair(*x.chunk(2, dim=-1))
 
 
+@torch.compile
 def apply_rope(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
     """Rotate the first ``rope.shape[-1]`` features of ``x`` [rows, heads, head_dim] by each row's [sin | cos]."""
     half = rope.shape[-1] // 2
@@ -123,29 +169,49 @@ def apply_rope(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
 def attention_with_sinks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor, valid: int) -> torch.Tensor:
     """Softmax attention of every one of the first ``valid`` rows over the same rows; q [S, H, D], k / v [S, G, D]
     bf16 (G divides H: grouped-query attention), sinks [H] fp32 logits that join every row's softmax but carry no
-    value. Padding rows output zeros.
-
-    A sink only rescales a row's output: by softmax mass ``exp(lse) / (exp(lse) + exp(sink))``, i.e.
-    ``sigmoid(lse - sink)``, from the log-sum-exp FlashAttention returns."""
+    value (FlashAttention-4 learnable sinks). Padding rows output zeros."""
     S, H, D = q.shape
-    out, lse, _ = flash_attn_func(
-        q[None, :valid], k[None, :valid], v[None, :valid], softmax_scale=D**-0.5, return_attn_probs=True
+    out, _ = flash_attn_func(
+        q[None, :valid], k[None, :valid], v[None, :valid], softmax_scale=D**-0.5, learnable_sink=sinks
     )
-    weight = torch.sigmoid(lse[0].T - sinks.float())
-    out = out[0].float() * weight[..., None]
-    return torch.cat([out.to(q.dtype), out.new_zeros(S - valid, H, D, dtype=q.dtype)])
+    return torch.cat([out[0], out.new_zeros(S - valid, H, D)])
+
+
+_mxfp8 = None
+
+
+@atexit.register
+def _free_mxfp8() -> None:
+    """Drop the cuDNN graphs before the interpreter shuts down: nanobind reports those still alive as leaks."""
+    global _mxfp8
+    if _mxfp8 is not None:
+        _mxfp8.graphs.clear()
+        _mxfp8 = None
+
+
+def attention_with_sinks_mxfp8(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor, valid: int):
+    global _mxfp8
+    if _mxfp8 is None:
+        _mxfp8 = CudnnMxfp8Sdpa()
+    S, H, D = q.shape
+    mx = quantize_qkv(q[None, :valid], k[None, :valid], v[None, :valid])
+    out = _mxfp8(mx, D**-0.5, sinks=sinks)
+    return torch.cat([out[0], out.new_zeros(S - valid, H, D)])
+
+
 
 
 class Attention(nn.Module):
-    def __init__(self, config: ModelConfig, num_modality: int) -> None:
+    def __init__(self, config: ModelConfig, num_modality: int, mxfp8: bool = False) -> None:
         super().__init__()
         hidden, D = config.hidden_size, config.head_dim
         self.num_heads_q, self.num_heads_kv, self.head_dim = config.num_heads_q, config.num_heads_kv, D
+        self.attend = attention_with_sinks_mxfp8 if mxfp8 else attention_with_sinks
         self.q_size, self.kv_size = self.num_heads_q * D, self.num_heads_kv * D
         self.pre_norm = RMSNorm(hidden, num_modality)
-        self.linear_g = GroupedLinear(hidden, self.num_heads_q, num_modality, dtype=torch.float32)
-        self.linear_qkv = GroupedLinear(hidden, self.q_size + 2 * self.kv_size, num_modality)
-        self.linear_proj = GroupedLinear(self.q_size, hidden, num_modality)
+        self.linear_g = QuackGroupedGemm(hidden, self.num_heads_q, num_modality, dtype=torch.float32)
+        self.linear_qkv = QuackGroupedGemm(hidden, self.q_size + 2 * self.kv_size, num_modality)
+        self.linear_proj = QuackGroupedGemm(self.q_size, hidden, num_modality)
         self.sinks = nn.Parameter(torch.empty(self.num_heads_q, dtype=torch.float32))
         self.q_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
         self.k_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
@@ -162,7 +228,7 @@ class Attention(nn.Module):
 
         q, k, v = parallel.seq_to_head(q), parallel.seq_to_head(k), parallel.seq_to_head(v)
         sinks = self.sinks.chunk(parallel.world_size(), dim=-1)[parallel.rank()]
-        out = parallel.head_to_seq(attention_with_sinks(q, k, v, sinks, ctx.valid))
+        out = parallel.head_to_seq(self.attend(q, k, v, sinks, ctx.valid))
 
         gate = torch.sigmoid(g).view(rows, H)
         out = (out[ctx.perm].float() * gate.float()[..., None]).flatten(1).bfloat16()
@@ -178,8 +244,8 @@ class MLP(nn.Module):
     def __init__(self, hidden: int, intermediate: int, num_modality: int) -> None:
         super().__init__()
         self.pre_norm = RMSNorm(hidden, num_modality)
-        self.gate_up_proj = GroupedLinear(hidden, 2 * intermediate, num_modality)
-        self.down_proj = GroupedLinear(intermediate, hidden, num_modality)
+        self.gate_up_proj = QuackGroupedGemm(hidden, 2 * intermediate, num_modality)
+        self.down_proj = QuackGroupedGemm(intermediate, hidden, num_modality)
 
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         x = self.pre_norm(x, ctx.sizes)
@@ -210,14 +276,20 @@ class MultiHeadMoE(nn.Module):
         self.router = nn.Module()
         self.router.weight = nn.Parameter(torch.empty(self.padded_heads * E, d, dtype=torch.float32))
         self.router.register_buffer("expert_bias", torch.zeros(self.padded_heads * E, dtype=torch.float32))
-        # Per expert: gate rows, then up rows.
+        # Per expert: gate rows, then up rows in the checkpoint; :meth:`interleave_gate_up_` (run once after loading)
+        # interleaves them for the fused SwiGLU epilogue.
         self.W_gate_up = nn.Parameter(torch.empty(lE, 2 * f, d, dtype=torch.bfloat16))
         self.W_down = nn.Parameter(torch.empty(lE, d, f, dtype=torch.bfloat16))
+        self.gate_up_interleaved = False
 
-    def _expert_weights(self, i: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """(gate [d, f], up [d, f], down [f, d]) of local expert ``i``."""
-        f = self.d_expert
-        return self.W_gate_up[i, :f].t(), self.W_gate_up[i, f:].t(), self.W_down[i].t()
+    @torch.no_grad()
+    def interleave_gate_up_(self) -> None:
+        """Reorder every expert's W_gate_up rows from [gate | up] to g0, u0, g1, u1, ... in place, one expert at a time."""
+        if self.gate_up_interleaved:
+            return
+        for w in self.W_gate_up:
+            w.copy_(interleave_gate_up(w))
+        self.gate_up_interleaved = True
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """x [S, lH, d] -> per local head the top-k (probs, expert ids), each [lH, S, top_k]."""
@@ -230,30 +302,56 @@ class MultiHeadMoE(nn.Module):
         probs = F.normalize(scores.gather(-1, ids), p=1, dim=-1, eps=1e-12) * self.route_scale
         return probs, ids
 
-    def _experts(self, x: torch.Tensor, probs: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
-        """Weighted sum of every token's routed experts. One GEMM per expert: the place to plug in a grouped GEMM."""
-        S, lH, d = x.shape
-        out = torch.zeros(S, lH, d, dtype=torch.float32, device=x.device)
-        for h in range(lH):
-            if self.head_start + h >= self.num_heads:
-                continue
-            flat = ids[h].flatten()
-            order = torch.argsort(flat, stable=True)
-            tokens = order // self.top_k
-            weights = probs[h].flatten()[order]
-            inputs = x[:, h].index_select(0, tokens)
-            outputs = torch.empty_like(inputs)
-            start = 0
-            for e, n in enumerate(torch.bincount(flat, minlength=self.num_experts).tolist()):
-                if n:
-                    w_gate, w_up, w_down = self._expert_weights(h * self.num_experts + e)
-                    rows = inputs[start : start + n]
-                    hidden = swiglu7_pair(rows @ w_gate, rows @ w_up).to(x.dtype)
-                    outputs[start : start + n] = hidden @ w_down
-                    start += n
-            out[:, h].index_add_(0, tokens, outputs.float() * weights[:, None])
-        return out.to(x.dtype)
+    # Routed rows per pair of grouped GEMMs: bounds the [rows, 2f] / [rows, f] intermediates.
+    MAX_CHUNK_ROWS = 1 << 19
 
+    def _experts(self, x: torch.Tensor, probs: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """Weighted sum of every token's routed experts, on Quack grouped GEMMs over the (head, token, slot) rows
+        sorted by local expert: gate / up with a fused clamped SwiGLU (rows gathered in the GEMM), then down. The
+        experts run in fixed-size chunks (stable kernel shapes, bounded memory); one host sync for the chunk bounds."""
+        if not self.gate_up_interleaved:
+            raise RuntimeError("call interleave_gate_up_() after loading the expert weights")
+        S, lH, d = x.shape
+        E, k, f = self.num_experts, self.top_k, self.d_expert
+        nh = max(0, min(lH, self.num_heads - self.head_start))  # local heads that are not padding
+        out = torch.zeros(S * lH, d, dtype=torch.float32, device=x.device)
+        if nh == 0:
+            return out.view(S, lH, d).to(x.dtype)
+
+        lE = nh * E
+        expert = (ids[:nh] + (torch.arange(nh, device=x.device) * E).view(nh, 1, 1)).flatten()
+        order = torch.argsort(expert, stable=True)
+        head, token = order // (S * k), order % (S * k) // k
+        rows = (token * lH + head).to(torch.int32)  # rows of x.view(S * lH, d)
+        weights = probs[:nh].flatten()[order]
+        cu = torch.zeros(lE + 1, dtype=torch.int32, device=x.device)
+        cu[1:] = torch.bincount(expert, minlength=lE).cumsum(0)
+
+        G = lE  # experts per chunk: halve while the expected rows exceed MAX_CHUNK_ROWS
+        while G % 2 == 0 and nh * S * k * G > self.MAX_CHUNK_ROWS * lE:
+            G //= 2
+        bounds = cu[::G].tolist()
+        x_rows = x.reshape(S * lH, d)
+        for c in range(lE // G):
+            r0, r1 = bounds[c], bounds[c + 1]
+            if r0 == r1:
+                continue
+            experts = slice(c * G, (c + 1) * G)
+            cu_chunk = cu[c * G : (c + 1) * G + 1] - r0
+            idx = rows[r0:r1].clone()  # A_idx must be 16-byte aligned
+            hidden = x.new_empty(r1 - r0, f)
+            _swiglu7_epilogue(
+                x_rows, self.W_gate_up[experts].transpose(1, 2), out={"postact": hidden}, store_d=False,
+                tuned=False, cu_seqlens_m=cu_chunk, A_idx=idx,
+            )
+            y = quack_gemm(hidden, self.W_down[experts].transpose(1, 2), cu_seqlens_m=cu_chunk, tuned=False)
+            # out.index_add_(0, idx.long(), y.float() * weights[r0:r1, None])
+            # determinitic version of index_add_
+            out.index_put_((idx.long(),), y.float() * weights[r0:r1, None], accumulate=True)
+        return out.view(S, lH, d).to(x.dtype)
+
+    
+    
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         s = x.shape[0]
         heads = x.view(s, self.num_heads, self.d_head)
@@ -274,14 +372,14 @@ class MoELayer(nn.Module):
         hidden, moe = config.hidden_size, config.moe_config
         mid = moe.split_merge_intermediate_size or hidden
         self.pre_norm = RMSNorm(hidden, NUM_MODALITY)
-        self.split_linear = GroupedLinear(hidden, mid)
-        self.merge_linear = GroupedLinear(mid, hidden)
+        self.split_linear = QuackGroupedGemm(hidden, mid)
+        self.merge_linear = QuackGroupedGemm(mid, hidden)
         self.moe_mlp = MultiHeadMoE(mid, moe)
         shared, specific = moe.shared_expert_intermediate_size, moe.modality_specific_expert_intermediate_size
-        self.shared_gate_up_proj = GroupedLinear(hidden, 2 * shared)
-        self.shared_down_proj = GroupedLinear(shared, hidden)
-        self.modality_gate_up_proj = GroupedLinear(hidden, 2 * specific, NUM_MODALITY)
-        self.modality_down_proj = GroupedLinear(specific, hidden, NUM_MODALITY)
+        self.shared_gate_up_proj = QuackGroupedGemm(hidden, 2 * shared)
+        self.shared_down_proj = QuackGroupedGemm(shared, hidden)
+        self.modality_gate_up_proj = QuackGroupedGemm(hidden, 2 * specific, NUM_MODALITY)
+        self.modality_down_proj = QuackGroupedGemm(specific, hidden, NUM_MODALITY)
 
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         x = self.pre_norm(x, ctx.sizes)
@@ -296,6 +394,11 @@ class MoELayer(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _tf32_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """x @ w.T on fp32 operands, as :class:`QuackGroupedGemm` runs it (TF32)."""
+    return quack_gemm(x, w.t(), tuned=False)
+
+
 class HyperConnection(nn.Module):
     """mHC around one branch: the ``n`` residual streams are mixed into the branch input (pre), and the branch output
     is spread back over them while the streams mix (post, res). One fp32 linear of the RMS-normalized streams gives
@@ -307,11 +410,16 @@ class HyperConnection(nn.Module):
     def __init__(self, n: int, c: int, num_modality: int) -> None:
         super().__init__()
         self.n = n
-        self.proj = GroupedLinear(n * c, 2 * n + n * n, num_modality, dtype=torch.float32)
+        self.proj = QuackGroupedGemm(n * c, 2 * n + n * n, num_modality, dtype=torch.float32)
         self.bias = nn.Parameter(torch.empty(2 * n + n * n, dtype=torch.float32))
+        self.register_buffer("scale", torch.ones(3, dtype=torch.float32), persistent=False)
+
+    def reset_buffers(self) -> None:
+        self.scale.fill_(1.0)
 
     def pre(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Streams s [T, n, c] -> (h_post [T, n], h_res [T, n, n], branch input [T, c]), all in s's dtype."""
+        return tile_pre(s, self.proj.weight, ctx.sizes, self.bias, self.scale, gemm=_tf32_gemm)
         T, n = s.shape[0], self.n
         x = rms_norm(s.flatten(1), None, [], 1e-6, torch.float32)
         h = self.proj(x, ctx.sizes) + self.bias
@@ -325,6 +433,7 @@ class HyperConnection(nn.Module):
 
     @staticmethod
     def post(s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
+        return tile_post(s, out, h_post, h_res)
         spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
         return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
 
@@ -337,7 +446,8 @@ class TransformerLayer(nn.Module):
         num_modality = NUM_MODALITY if layer_idx in config.mm_layers else 1
         n, c = config.mhc_config.num_stream, config.hidden_size
         self.n = n
-        self.attention = Attention(config, num_modality)
+        # MXFP8 attention, except bf16 in the first and last layers.
+        self.attention = Attention(config, num_modality, mxfp8=0 < layer_idx < config.num_layers - 1)
         if layer_idx in config.moe_config.moe_layers:
             self.mlp = MoELayer(config)
         else:
@@ -491,3 +601,6 @@ class Magi2Transformer(nn.Module):
     def reset_buffers(self) -> None:
         """Recompute the non-persistent buffers (after building on the meta device)."""
         self.pre_adapter.rope.reset_buffers()
+        for module in self.modules():
+            if isinstance(module, HyperConnection):
+                module.reset_buffers()

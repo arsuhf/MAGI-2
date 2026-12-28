@@ -38,8 +38,7 @@
       "time_pos_fps": 5.0
     },
     "seed": 42,
-    "video_decoder": "turbo",
-    "offload_text_encoder": true,
+    "video_decoder": "wan",
     "model_path": "${MAGI2_CKPT_ROOT}/base",
     "vae_model_path": "${MAGI2_CKPT_ROOT}/vae/Wan2.2_VAE.pth",
     "turbo_vae_model_path": "${MAGI2_CKPT_ROOT}/turbo_vae",

@@ -4,12 +4,14 @@
 
 """MAGI-2 end to end: prompt (+ first frame, + references) -> video and audio latents -> mp4.
 
-Every rank holds its share of the transformer and runs every denoising step. Rank 0 alone holds the text encoder and
-the VAEs: it encodes the request, broadcasts the conditions, and decodes and saves the result.
+Every rank holds its share of the transformer and runs every denoising step. The Wan2.2 VAE is on every rank too, and
+splits each frame over them. Rank 0 alone holds the text encoder, the Turbo-VAED decoder and the audio VAE: it reads the
+request, broadcasts the conditions and the pixels to encode, and saves the result.
 """
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import math
 import os
@@ -23,6 +25,7 @@ import numpy as np
 import soundfile as sf
 import torch
 from PIL import Image
+from tqdm import tqdm
 
 from inference.common.magi2_config import Magi2Config
 from inference.infra import parallel
@@ -31,8 +34,7 @@ from inference.model.ear_vae import AudioVAE
 from inference.model.magi2 import Magi2Transformer
 from inference.model.text_encoder import JointTextEncoder
 from inference.model.turbo_vaed import get_turbo_vaed
-from inference.model.vae2_2 import get_vae2_2
-from inference.prompt_enhancement import enhance_prompt
+from inference.model.wan2_2_vae_parallel_fp16 import get_vae2_2
 from inference.utils import print_mem_info_rank_0, print_rank_0
 
 from .data_proxy import References, Sequence
@@ -83,7 +85,6 @@ class Request:
     aspect_ratio: str = "16:9"
     fps: float = 25.0
     seed: int = 42
-    enhance_prompt: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +191,7 @@ def denoise(
     def hold(x: torch.Tensor) -> torch.Tensor:
         return x if first_frame is None else torch.cat([first_frame.to(x), x[:, 1:]], dim=1)
 
-    for i in range(steps):
+    for i in tqdm(range(steps), desc="denoise", disable=not parallel.is_main()):
         video = hold(video)
         video_t = video_ts[i].repeat(T)
         if first_frame is not None:
@@ -198,7 +199,6 @@ def denoise(
         v_video, v_audio = seq.forward(model, video, video_t, audio, audio_t=float(audio_ts[i]))
         video = hold(video - v_video * (video_ts[i] - video_ts[i + 1]).to(video.device))
         audio = audio - v_audio * (audio_ts[i] - audio_ts[i + 1]).to(audio.device)
-        print_rank_0(f"[magi2] step {i + 1}/{steps}")
     return video, audio
 
 
@@ -215,65 +215,75 @@ class Magi2Pipeline:
         print_rank_0("[magi2] loading the transformer")
         self.model = load_model(config.arch_config, ec.model_path, device)
 
+        self.vae = get_vae2_2(ec.vae_model_path, device, weight_dtype=torch.float16)
         if parallel.is_main():
-            self.text_encoder = JointTextEncoder(ec.txt_model_path, device, offload=ec.offload_text_encoder)
-            self.vae = get_vae2_2(ec.vae_model_path, device, weight_dtype=torch.float32)
+            self.text_encoder = JointTextEncoder(ec.txt_model_path, device)
             if ec.video_decoder == "turbo":
                 self.turbo_vae = get_turbo_vaed(ec.turbo_vae_model_path, device, torch.bfloat16)
             self.audio_vae = AudioVAE(ec.audio_vae_model_path, ec.audio_latent_stats_path, device)
         parallel.barrier()
         print_mem_info_rank_0("[magi2] models loaded")
 
-    # Rank 0: encoders
+    # Every rank: the Wan2.2 VAE's encoder
 
     @torch.no_grad()
-    def _encode_image(self, path: str, width: int, height: int) -> torch.Tensor:
-        """First frame -> [C, 1, h, w] latent: center-cropped to the aspect ratio, then lanczos-resized."""
+    def _encode_pixels(self, pixels: Optional[torch.Tensor]) -> torch.Tensor:
+        """Rank 0's [1, 3, T, H, W] fp32 pixels (None on the other ranks) -> [C, t, h, w] latent on every rank."""
+        pixels = parallel.broadcast_tensor(pixels, self.device)
+        # A frame with fewer latent rows or columns than ranks may not split: every rank then encodes all of it.
+        cells = min(pixels.shape[-2] // self.ec.vae_stride[1], pixels.shape[-1] // self.ec.vae_stride[2])
+        if 1 < parallel.world_size() <= cells:
+            return self.vae.encode(pixels, parallel=True)[0]
+        return parallel.broadcast_tensor(self.vae.encode(pixels)[0], self.device)
+
+    # Rank 0: the request
+
+    def _image_pixels(self, path: str, width: int, height: int) -> torch.Tensor:
+        """First frame -> [1, 3, 1, H, W] pixels: center-cropped to the aspect ratio, then lanczos-resized."""
         image = resizecrop(load_image(path), height, width).resize((width, height), Image.Resampling.LANCZOS)
         pixels = torch.from_numpy(np.asarray(image).astype(np.float32) / 255.0).permute(2, 0, 1)
         pixels = (2.0 * pixels - 1.0).to(self.device, torch.bfloat16)
-        return self.vae.encode(pixels[None, :, None].float())[0]
+        return pixels[None, :, None].float()
 
     @torch.no_grad()
-    def _encode_frames(self, frames: np.ndarray) -> torch.Tensor:
-        return self.vae.encode(_vae_input(frames, self.device))[0]
-
-    @torch.no_grad()
-    def _encode_conditions(self, request: Request, width: int, height: int) -> dict:
-        """Everything the denoising needs from the request, on the host."""
+    def _encode_conditions(self, request: Request) -> tuple[dict, list[str], list[str]]:
+        """What the denoising needs from the request besides the video latents, on the host, and the paths of the
+        reference images and videos."""
         groups = parse_groups(request.reference_groups)
         images, videos, audios, parents = split_groups(groups)
 
-        prompt = request.prompt
-        if request.enhance_prompt and not groups:
-            prompt = enhance_prompt(prompt, request.image)
-            print_rank_0(f"[magi2] prompt enhanced ({len(prompt)} chars)")
-
-        text = self.text_encoder.encode(prompt, groups)
+        text = self.text_encoder.encode(request.prompt, groups)
         print_rank_0(f"[magi2] text features {tuple(text.shape)}")
 
         own_track = [p >= 0 and path == videos[p] for path, p in zip(audios, parents)]
-        return {
+        cond = {
             "text": text,
             "audio_parents": parents,
-            "first_frame": None if request.image is None else self._encode_image(request.image, width, height).cpu(),
             "ref_audios": [
                 self.audio_vae.encode(torch.from_numpy(load_reference_audio(path, own_track=own))).cpu()
                 for path, own in zip(audios, own_track)
             ],
-            "ref_images": [self._encode_frames(prepare_reference_image(p)).cpu() for p in images],
-            "ref_videos": [self._encode_frames(prepare_reference_video(p)).cpu() for p in videos],
+            "num_images": len(images),
+            "num_videos": len(videos),
         }
+        return cond, images, videos
 
-    # Rank 0: decoders
+    # Decoders
 
     @torch.no_grad()
-    def _decode_video(self, latent: torch.Tensor, tail: int) -> np.ndarray:
-        """[C, T, H, W] latent -> [T' + tail, H', W', 3] uint8, ending in ``tail`` copies of the last frame."""
+    def _decode_video(self, latent: torch.Tensor, tail: int) -> Optional[np.ndarray]:
+        """[C, T, H, W] latent -> [T' + tail, H', W', 3] uint8, ending in ``tail`` copies of the last frame. Called on
+        every rank with the same latent; None on all but rank 0."""
         if self.ec.video_decoder == "turbo":
+            if not parallel.is_main():
+                return None
             video = self.turbo_vae.decode(latent[None].to(self.device, torch.bfloat16))[0]
         else:
-            video = self.vae.decode(latent[None].to(self.device, torch.float32))[0]
+            latent = latent[None].to(self.device, torch.float32)
+            video = self.vae.decode(latent, parallel=parallel.world_size() > 1)
+            if video is None:
+                return None
+            video = video[0]
         chunks = []
         for start in range(0, video.shape[1], _DECODE_CHUNK):
             chunk = video[:, start : start + _DECODE_CHUNK].float().mul(0.5).add(0.5).clamp(0, 1).mul(255)
@@ -304,17 +314,27 @@ class Magi2Pipeline:
             f"[magi2] {width}x{height} at {request.fps:g} fps, {T} video / {A} audio latents, seed {request.seed}"
         )
 
-        cond = self._encode_conditions(request, width, height) if parallel.is_main() else None
+        main = parallel.is_main()
+        cond, images, videos = self._encode_conditions(request) if main else (None, None, None)
         cond = parallel.broadcast_object(cond)
 
-        def to(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
-            return [t.to(dev) for t in tensors]
+        first_frame = None
+        if request.image is not None:
+            first_frame = self._encode_pixels(self._image_pixels(request.image, width, height) if main else None)
+        ref_images = [
+            self._encode_pixels(_vae_input(prepare_reference_image(images[i]), dev) if main else None)
+            for i in range(cond["num_images"])
+        ]
+        ref_videos = [
+            self._encode_pixels(_vae_input(prepare_reference_video(videos[i]), dev) if main else None)
+            for i in range(cond["num_videos"])
+        ]
 
         grid = (T, height // ec.vae_stride[1], width // ec.vae_stride[2])
         refs = References(
-            audios=to(cond["ref_audios"]),
-            images=to(cond["ref_images"]),
-            videos=to(cond["ref_videos"]),
+            audios=[t.to(dev) for t in cond["ref_audios"]],
+            images=ref_images,
+            videos=ref_videos,
             audio_parents=cond["audio_parents"],
         )
         seq = Sequence(
@@ -333,7 +353,7 @@ class Magi2Pipeline:
             seq,
             video=sample_noise((1, ec.z_dim, *grid), seed=request.seed, stream="base_video", device=dev)[0],
             audio=sample_noise((1, A, 64), seed=request.seed, stream="base_audio", device=dev)[0],
-            first_frame=None if cond["first_frame"] is None else cond["first_frame"].to(dev),
+            first_frame=first_frame,
             steps=ec.num_inference_steps,
             video_shift=ec.shift,
             audio_shift=ec.audio_shift,
@@ -341,11 +361,15 @@ class Magi2Pipeline:
         del seq
         print_mem_info_rank_0("[magi2] denoising done")
 
-        if not parallel.is_main():
+        frames = self._decode_video(video, tail_frames(request.fps))
+        if frames is None:
             return None
-        return self._decode_video(video, tail_frames(request.fps)), self._decode_audio(audio)
+        return frames, self._decode_audio(audio)
 
     def run(self, request: Request, output_path: str) -> None:
+        # Return the previous request's cached blocks, or a batch of long clips leaves the text encoder no room.
+        gc.collect()
+        torch.cuda.empty_cache()
         result = self.generate(request)
         if result is not None:
             frames, waveform = result

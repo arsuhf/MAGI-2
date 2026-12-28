@@ -37,7 +37,7 @@ from functools import reduce
 import torch
 import torch.nn.functional as F
 from einops import rearrange
-from flash_attn import flash_attn_func
+from flash_attn.cute import flash_attn_func
 from safetensors.torch import load_file
 from torch import nn
 
@@ -247,7 +247,8 @@ class Attention(nn.Module):
 
         # FlashAttention takes fp16 / bf16 inputs.
         q, k, v = (rearrange(t, "b h n d -> b n h d").to(torch.float16) for t in (q, k, v))
-        out = flash_attn_func(q, k, v).to(dtype=x.dtype)
+        out, _ = flash_attn_func(q, k, v)
+        out = out.to(dtype=x.dtype)
         return self.to_out(rearrange(out, "b n h d -> b n (h d)"))
 
 
@@ -320,7 +321,7 @@ class AudioVAE:
         self.vae = EAR_VAE()
         # Read on the host so the VAE leaves no transient allocation on the GPU before the transformer loads.
         weights = os.path.join(model_dir, "pretrained_weight", "ear_vae_44k.pyt")
-        self.vae.load_state_dict(torch.load(weights, map_location="cpu", weights_only=False))
+        self.vae.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
         self.vae.to(device).eval().requires_grad_(False)
 
         stats = load_file(stats_path)

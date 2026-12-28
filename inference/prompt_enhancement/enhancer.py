@@ -8,10 +8,10 @@ Rewrites a short user prompt into the dense structured caption the video model
 expects. T2V and I2V use different caption templates / JSON schemas; both render
 the model JSON to readable Markdown via ``pe_markdown``.
 
-LLM transport is intentionally thin: subclass :class:`LLMClient` to call whatever
-provider you use. The default client talks to an OpenAI-compatible endpoint set by
-the environment: ``MAGI2_PE_API_KEY`` (PE is skipped without it),
-``MAGI2_PE_BASE_URL`` and ``MAGI2_PE_MODEL``.
+The inference pipeline never calls it: a prompt and its image leave the machine only
+if you run PE yourself, against the endpoint you choose. LLM transport is
+intentionally thin: use :class:`OpenAICompatibleClient`, or subclass
+:class:`LLMClient` to call whatever provider you use.
 """
 
 from __future__ import annotations
@@ -19,8 +19,6 @@ from __future__ import annotations
 import base64
 import io
 import json
-import os
-import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,9 +31,6 @@ from .pe_schemas import I2V_RESPONSE_SCHEMA, T2V_RESPONSE_SCHEMA
 
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 
-API_KEY_ENV, BASE_URL_ENV, MODEL_ENV = "MAGI2_PE_API_KEY", "MAGI2_PE_BASE_URL", "MAGI2_PE_MODEL"
-DEFAULT_MODEL = "gemini-3.1-pro-preview"
-DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 MAX_OUTPUT_TOKENS = 16384
 
 
@@ -108,7 +103,7 @@ class LLMClient(ABC):
 class OpenAICompatibleClient(LLMClient):
     """Minimal OpenAI-compatible client; provide your own :class:`LLMClient` for other backends."""
 
-    def __init__(self, api_key: str, base_url: str = DEFAULT_BASE_URL, timeout: float = 180.0):
+    def __init__(self, api_key: str, base_url: str, timeout: float = 180.0):
         import openai
 
         self.client = openai.OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
@@ -124,7 +119,7 @@ class PromptEnhancer:
     def __init__(
         self,
         client: LLMClient,
-        model: str = DEFAULT_MODEL,
+        model: str,
         max_output_tokens: int = MAX_OUTPUT_TOKENS,
     ):
         self.client = client
@@ -174,22 +169,3 @@ class PromptEnhancer:
             )
 
         return render_markdown(pe_result)
-
-
-_default_enhancer: Optional[PromptEnhancer] = None
-
-
-def enhance_prompt(prompt: str, image: Optional[str | Image.Image]) -> str:
-    """Enhance a prompt; I2V when ``image`` is set, otherwise T2V.
-
-    Returns ``prompt`` unchanged, with a warning, when ``MAGI2_PE_API_KEY`` is not set.
-    """
-    global _default_enhancer
-    if _default_enhancer is None:
-        api_key = os.environ.get(API_KEY_ENV)
-        if not api_key:
-            warnings.warn(f"{API_KEY_ENV} is not set: prompt enhancement is skipped and the prompt is used as given")
-            return prompt
-        client = OpenAICompatibleClient(api_key, os.environ.get(BASE_URL_ENV) or DEFAULT_BASE_URL)
-        _default_enhancer = PromptEnhancer(client, model=os.environ.get(MODEL_ENV) or DEFAULT_MODEL)
-    return _default_enhancer.enhance(prompt, image)

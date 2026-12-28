@@ -12,7 +12,7 @@ experts). Dense weights are replicated.
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
@@ -51,6 +51,16 @@ def broadcast_object(obj: Any) -> Any:
     box = [obj]
     dist.broadcast_object_list(box, src=0)
     return box[0]
+
+
+def broadcast_tensor(x: Optional[torch.Tensor], device: torch.device) -> torch.Tensor:
+    """``x`` of rank 0 on every rank's ``device``; the other ranks' ``x`` is ignored and may be None."""
+    if world_size() == 1:
+        return x.to(device)
+    shape, dtype = broadcast_object((x.shape, x.dtype) if is_main() else None)
+    x = x.to(device).contiguous() if is_main() else torch.empty(shape, dtype=dtype, device=device)
+    dist.broadcast(x, src=0)
+    return x
 
 
 # ---------------------------------------------------------------------------

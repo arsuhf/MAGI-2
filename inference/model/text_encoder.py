@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import math
 import subprocess
+import weakref
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from PIL import Image
 
+from inference.infra import parallel
 from inference.pipeline.references import FFMPEG, MAX_REFERENCE_SECONDS, load_image, media_seconds, video_size
 
 # The conditioning text format, verbatim: changing (or translating) it changes the features.
@@ -39,8 +42,10 @@ QWEN_VIDEO_FPS = 2.0
 QWEN_MAX_VIDEO_FRAMES = 768
 TRANSFORMERS_VERSION = "5.17.0"
 MAX_PROMPT_TOKENS = 16384
+NUM_LAYERS = 64
 FEATURE_LAYER = 61  # hidden_states[-3] of the 64 decoder layers
 FEATURE_DIM = 5120
+_PIN_ALIGN = 512  # byte alignment of each weight in the pinned buffer
 
 
 def _size_value(size, name: str) -> int:
@@ -92,11 +97,18 @@ def _find(ids: list[int], needle: list[int], after: int = 0) -> int:
     raise ValueError(f"missing Qwen marker {needle}")
 
 
-class JointTextEncoder:
-    """Qwen3.5 features of the prompt, read with the reference media in context. With ``offload`` the weights stay
-    on the host and move to ``device`` only while :meth:`encode` runs."""
+def _device_map(gpus: int) -> dict[str, int]:
+    """The decoder layers in contiguous shards over the GPUs; the vision tower and the embeddings on the first."""
+    first = ("visual", "language_model.embed_tokens", "language_model.rotary_emb")
+    layers = {f"language_model.layers.{i}": i * gpus // NUM_LAYERS for i in range(NUM_LAYERS)}
+    return {**dict.fromkeys(first, 0), **layers, "language_model.norm": gpus - 1}
 
-    def __init__(self, model_path: str, device: torch.device | str, offload: bool = True) -> None:
+
+class JointTextEncoder:
+    """Qwen3.5 features of the prompt, read with the reference media in context. The weights stay pinned on the host;
+    while :meth:`encode` runs, the decoder layers are spread over every visible GPU. ``device`` must be ``cuda:0``."""
+
+    def __init__(self, model_path: str, device: torch.device | str) -> None:
         import transformers
         from transformers import AutoProcessor, Qwen3_5Model
 
@@ -106,22 +118,50 @@ class JointTextEncoder:
             raise RuntimeError(
                 f"the text encoder needs transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}"
             )
-        self.device, self.offload = device, offload
+        self.device = device
         self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
+        # Some checkpoints ship the chat template only in tokenizer_config.json.
+        self.processor.chat_template = self.processor.chat_template or self.processor.tokenizer.chat_template
         self.model = Qwen3_5Model.from_pretrained(
-            model_path, dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True
+            model_path,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            local_files_only=True,
+            device_map=_device_map(parallel.world_size() if dist.is_initialized() else torch.cuda.device_count()),
         )
         text = self.model.config.text_config
-        if text.num_hidden_layers != 64 or text.hidden_size != FEATURE_DIM:
+        if text.num_hidden_layers != NUM_LAYERS or text.hidden_size != FEATURE_DIM:
             raise ValueError("the text encoder must be Qwen3.5-27B: 64 decoder layers of width 5120")
         self.model = self.model.eval().requires_grad_(False)
-        # Moving to the device keeps these host tensors, so offloading only has to point the module back at them.
-        self._host = {name: t.data for name, t in self._tensors()}
-        if not offload:
-            self.model.to(device)
+        self._home = {name: t.device for name, t in self._tensors()}
+        self._host = self._pin()
+        torch.cuda.empty_cache()
 
     def _tensors(self):
         return [*self.model.named_parameters(), *self.model.named_buffers()]
+
+    def _pin(self) -> dict[str, torch.Tensor]:
+        """Packs every weight into one page-locked host buffer and points the module at its views, so each upload is
+        a plain DMA. The buffer is registered at its exact size: torch's pinned allocator rounds up to a power of two
+        (55.6 GB -> 64 GiB). Uploads keep these host tensors, so offloading only points the module back at them."""
+        tensors = self._tensors()
+        sizes = [-(-t.nbytes // _PIN_ALIGN) * _PIN_ALIGN for _, t in tensors]
+        buffer = torch.empty(sum(sizes), dtype=torch.uint8)
+        cudart = torch.cuda.cudart()
+        torch.cuda.check_error(cudart.cudaHostRegister(buffer.data_ptr(), buffer.nbytes, 0))
+        weakref.finalize(self, cudart.cudaHostUnregister, buffer.data_ptr())
+        host, start = {}, 0
+        for (name, t), size in zip(tensors, sizes):
+            view = buffer[start : start + t.nbytes].view(t.dtype).view(t.shape)
+            view.copy_(t.data)
+            t.data = host[name] = view
+            start += size
+        return host
+
+    def _to_device(self) -> None:
+        # Stream-ordered before the forward, and the host side is never written: no sync needed.
+        for name, t in self._tensors():
+            t.data = self._host[name].to(self._home[name], non_blocking=True)
 
     def _to_host(self) -> None:
         for name, t in self._tensors():
@@ -230,8 +270,7 @@ class JointTextEncoder:
             for k, v in inputs.items()
             if isinstance(v, torch.Tensor)
         }
-        if self.offload:
-            self.model.to(self.device)
+        self._to_device()
         try:
             embeds, positions = self._embed(inputs)
             result = self.model(
@@ -243,8 +282,7 @@ class JointTextEncoder:
             )
             feature = result.hidden_states[-3][0, prompt_start:].to(device="cpu", dtype=torch.bfloat16)
         finally:
-            if self.offload:
-                self._to_host()
+            self._to_host()
         if not torch.isfinite(feature).all():
             raise ValueError("the text encoder returned nonfinite features")
         return feature

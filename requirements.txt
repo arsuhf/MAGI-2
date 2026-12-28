@@ -1,13 +1,21 @@
 diffusers==0.38.0
 einops>=0.8.0
-flash-attn>=2.7.4
+flash-attn-4==4.0.0b45
 imageio[ffmpeg]==2.37.3
 numpy>=1.26.0
+nvidia-cutlass-dsl[cu13]==4.8.1
+nvidia-cutlass-dsl-libs-base==4.8.1
+nvidia-cutlass-dsl-libs-core==4.8.1
+nvidia-cutlass-dsl-libs-cu12==4.8.1
+nvidia-cutlass-dsl-libs-cu13==4.8.1
 openai>=2.0.0
 Pillow>=10.0.0
 pydantic==2.12.2
+quack-kernels @ git+https://github.com/Dao-AILab/quack.git@41b9b43444dc568991a4ca0542eb769d12ac100b
 safetensors>=0.4.0
 soundfile>=0.12.1
-torch>=2.8.0
-torchvision>=0.23.0
+torch==2.16.0
+torchvision==0.29.2
 transformers==5.17.0
+flash-linear-attention==0.6.2
+./wheels/causal_conv1d-1.7.0-cp312-cp312-linux_x86_64.whl

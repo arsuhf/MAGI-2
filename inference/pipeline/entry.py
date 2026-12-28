@@ -55,8 +55,7 @@ def parse_args():
     p.add_argument("--fps", type=float, choices=FRAME_RATES, default=25.0)
     p.add_argument("--seconds", type=float, default=10.0)
     p.add_argument("--seed", type=int, help="Default: the config's (42).")
-    p.add_argument("--video-decoder", choices=["turbo", "wan"], help="Default: the config's (turbo).")
-    p.add_argument("--no-enhance", action="store_true", help="Skip prompt enhancement.")
+    p.add_argument("--video-decoder", choices=["turbo", "wan"], help="Default: the config's (wan).")
     p.add_argument("--output", default="output", help="Output directory.")
     p.add_argument("--skip-existing", action="store_true", help="Skip samples whose mp4 exists (resume a batch).")
     return p.parse_args()
@@ -68,7 +67,7 @@ def _read(path: str) -> str:
 
 
 def _prompt(path: str) -> str:
-    """A prompt file: text, or (.json) a caption in the prompt enhancer's JSON, which the model reads as Markdown."""
+    """A prompt file: text, or (.json) a structured caption, which the model reads as Markdown."""
     return render_markdown(_read(path)) if path.endswith(".json") else _read(path)
 
 
@@ -114,7 +113,6 @@ def main():
             aspect_ratio=sample.get("aspect_ratio", args.aspect_ratio),
             fps=float(sample.get("fps", args.fps)),
             seed=int(sample.get("seed", ec.seed if args.seed is None else args.seed)),
-            enhance_prompt=not args.no_enhance,
         )
         name = sample.get("name", f"sample_{idx:03d}")
         output_path = os.path.join(args.output, f"{name}.mp4")

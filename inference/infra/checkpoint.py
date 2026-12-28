@@ -87,6 +87,9 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
                         f"{name}: checkpoint {tuple(tensor.shape)} {tensor.dtype}, model {tuple(target.shape)} {target.dtype}"
                     )
                 target.copy_(tensor)
+    for module in model.modules():
+        if isinstance(module, MultiHeadMoE):
+            module.interleave_gate_up_()
     unused = len(set(index) - set(targets))
     print_rank_0(f"[magi2] loaded {len(targets)} tensors from {ckpt_dir} ({unused} unused)")
     return model.eval()
