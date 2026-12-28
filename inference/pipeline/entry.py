@@ -5,19 +5,19 @@
 """MAGI-2 inference entry point.
 
     # Image-to-video, 720p 25 fps
-    torchrun --nproc_per_node=8 inference/pipeline/entry.py \
+    torchrun --nproc_per_node=8 --module inference.pipeline.entry \
         --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt --output output/
 
     # The same at 540p 12.5 fps
-    torchrun --nproc_per_node=8 inference/pipeline/entry.py --resolution 540p --fps 12.5 \
+    torchrun --nproc_per_node=8 --module inference.pipeline.entry --resolution 540p --fps 12.5 \
         --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt --output output/
 
     # Text-to-video with reference media (slot order = ref_1, ref_2, ...)
-    torchrun --nproc_per_node=8 inference/pipeline/entry.py --prompt "..." \
+    torchrun --nproc_per_node=8 --module inference.pipeline.entry --prompt "..." \
         --reference-groups '[{"image_path": "a.png"}, {"video_path": "b.mp4", "audio_path": "b.mp4"}]'
 
     # A batch, one model load
-    torchrun --nproc_per_node=8 inference/pipeline/entry.py --samples assets/demo_samples.json --output output/
+    torchrun --nproc_per_node=8 --module inference.pipeline.entry --samples assets/demo_samples.json --output output/
 """
 
 import argparse

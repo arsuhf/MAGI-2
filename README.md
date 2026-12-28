@@ -11,53 +11,97 @@ and fused kernels for mixture-of-experts layers.
 
 ## Requirements
 
-- 8 GPUs with about 240 GB of memory each: every GPU holds about 146 GB of weights in bf16, and the peak is about
+- 8 GPUs with about 240 GB of memory each. Every GPU holds about 146 GB of weights in bf16, and the peak is about
   233 GB for a 30 s clip.
-- The [Dockerfile](Dockerfile)'s environment: PyTorch 2.16 (CUDA 13.2) and the exact versions of
-  [`requirements.lock`](requirements.lock), on the `nvcr.io/nvidia/pytorch:25.10-py3` image, which provides Python 3.12
-  and the CUDA 13.0 toolkit. The container does not run as root; `--user` makes the files it writes yours:
+- About 1.03 TB of free disk space for the checkpoints, plus space for the Docker image and outputs.
+- A Linux x86-64 host with Docker, NVIDIA GPU support, Git LFS, Bash and curl.
+
+## Get the code
+
+Clone the repository on the host and fetch the `causal_conv1d` wheel required by the Docker build.
 
 ```bash
-docker build -t magi-2:local .
-docker run --gpus all --ipc host --user "$(id -u):$(id -g)" -it -v $PWD:/workspace -v /path/to/ckpt:/workspace/ckpt magi-2:local
+git clone https://github.com/higgsfield-ai/MAGI-2.git
+cd MAGI-2
+git lfs install --local
+git lfs pull
 ```
 
 ## Checkpoints
 
-The MAGI-2 weights are at [sand-ai/MAGI-2](https://huggingface.co/sand-ai/MAGI-2) on Hugging Face; the text encoder
-and the VAEs come from their authors. Download them into `ckpt/` in the repository root (or into the directory set by
-`MAGI2_CKPT_ROOT`):
+Download the weights on the host from the repository root before starting Docker. The
+[Higgsfield CLI](https://github.com/higgsfield-ai/higgs-weights-cli) downloads [MAGI-2](https://open.higgsfield.ai/models/sand/magi-2),
+the Qwen3.5-27B text encoder, Wan2.2 VAE, εar-VAE and Turbo-VAED.
+
+### 1. Install the CLI
 
 ```bash
-hf download sand-ai/MAGI-2 --local-dir ckpt/base
-hf download Qwen/Qwen3.5-27B --local-dir ckpt/text_encoder
-hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ckpt/vae
-hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir ckpt/ear_vae
-# Optional, only for --video-decoder turbo
-hf download sand-ai/MAGI-2-TurboVAED --local-dir ckpt/turbo_vae
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/higgsfield-ai/higgs-weights-cli/main/tools/install.sh)"
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
+### 2. Sign in
+
+```bash
+higgs auth login
 ```
-ckpt/
-├── base/            # MAGI-2
-├── turbo_vae/       # Turbo-VAED video decoder (optional)
-├── text_encoder/    # Qwen3.5-27B
-├── vae/Wan2.2_VAE.pth   # Wan2.2 VAE
-└── ear_vae/         # εar-VAE audio VAE
+
+Create a [Higgsfield API key](https://open.higgsfield.ai/api-keys) and paste the full `id:secret` at the prompt.
+On a server without a system keyring, skip `higgs auth login` and set `HIGGSFIELD_API_KEY` through your secret manager.
+
+### 3. Download the weights
+
+```bash
+higgs download magi-2 ckpt/ --local-dir .
+```
+
+This downloads all five components into `./ckpt/`. Repeat the command to resume. Keep `.higgs/` and `ckpt/` on
+the same filesystem so the CLI can hard-link completed files.
+
+To store the weights on a separate disk, use these commands instead. Run Docker from the same shell.
+
+```bash
+higgs download magi-2 ckpt/ --local-dir /data/magi2-weights
+export MAGI2_CKPT_ROOT=/data/magi2-weights/ckpt
+```
+
+## Build and run with Docker
+
+The [Dockerfile](Dockerfile) installs PyTorch 2.16 (CUDA 13.2) and the dependencies in
+[`requirements.lock`](requirements.lock) on top of `nvcr.io/nvidia/pytorch:25.10-py3`.
+
+```bash
+docker build -t magi-2:local .
+docker run --gpus all --ipc host --user "$(id -u):$(id -g)" -it \
+    -v "$PWD:/workspace" \
+    -v "${MAGI2_CKPT_ROOT:-$PWD/ckpt}:/workspace/ckpt:ro" \
+    magi-2:local
 ```
 
 ## Inference
 
+Run the following commands inside the container from `/workspace`.
+
+**Image to video**
+
 ```bash
-# Image-to-video
-torchrun --nproc_per_node=8 inference/pipeline/entry.py \
+torchrun --nproc_per_node=8 --module inference.pipeline.entry \
     --image assets/sample_000.jpeg --prompt-file assets/sample_000.txt --output output/
+```
 
-# Text-to-video with references, called ref_1, ref_2, ... in the prompt
-torchrun --nproc_per_node=8 inference/pipeline/entry.py --prompt "ref_1 walks into the room of ref_2 ..." \
+**Text to video with references**
+
+Replace `person.png` and `room.mp4` with your own files. The prompt refers to the groups in order as `ref_1` and `ref_2`.
+
+```bash
+torchrun --nproc_per_node=8 --module inference.pipeline.entry \
+    --prompt "ref_1 walks into the room of ref_2" \
     --reference-groups '[{"image_path": "person.png"}, {"video_path": "room.mp4", "audio_path": "room.mp4"}]'
+```
 
-# The demo prompts in assets/
+**Run the demo batch**
+
+```bash
 bash scripts/run_demo.sh
 ```
 

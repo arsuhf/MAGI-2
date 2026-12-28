@@ -33,6 +33,7 @@ log_*.log
 # Model weights (downloaded separately)
 pretrained_models/
 ckpt/
+.higgs/
 
 # OS
 .DS_Store
