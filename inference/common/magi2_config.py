@@ -80,6 +80,11 @@ class ModelConfig(BaseModel):
     mm_layers: list[int] = Field(default_factory=lambda: [0, 1, 38, 39])
     # Positions carry a fourth, text-order axis next to (t, h, w).
     use_multimodal_rope: bool = True
+    # Kernels of the MXFP8 attention (every layer but the first and the last): NVIDIA's DeCo-Attention, which adds the
+    # first-order quantization error of the scores back, or cuDNN's.
+    mxfp8_attention: Literal["deco", "cudnn"] = "deco"
+    # Kernels of the routed experts: SGLang's fused routing and grouped GEMMs, or Quack's grouped GEMMs.
+    expert_kernels: Literal["sglang", "quack"] = "sglang"
     mhc_config: MHCConfig = Field(default_factory=MHCConfig)
     moe_config: MoEConfig = Field(default_factory=MoEConfig)
 
@@ -108,6 +113,23 @@ class DataProxyConfig(BaseModel):
 # --------------------------------------------------------------------------
 
 
+class StepCacheConfig(BaseModel):
+    """Denoising steps to skip (:mod:`inference.pipeline.step_cache`), counted from 0, and how far each one goes on along
+    the last change of the velocity. The numbers belong to one schedule: fit them again for another step count or shift."""
+
+    steps: Tuple[int, ...] = Field(min_length=1)
+    video_ahead: Tuple[float, ...]
+    audio_ahead: Tuple[float, ...]
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.steps[0] < 1 or any(a >= b for a, b in zip(self.steps, self.steps[1:])):
+            raise ValueError("step_cache.steps must rise, and the first step of a clip has to run")
+        if not len(self.steps) == len(self.video_ahead) == len(self.audio_ahead):
+            raise ValueError("step_cache needs one video_ahead and one audio_ahead for every step")
+        return self
+
+
 class EvaluationConfig(_PathsModel):
     vae_stride: Tuple[int, int, int] = (4, 16, 16)
     z_dim: int = 48
@@ -116,6 +138,8 @@ class EvaluationConfig(_PathsModel):
     num_inference_steps: int = 16
     shift: float = 7.0
     audio_shift: float = 3.0
+    # None: every step runs.
+    step_cache: Optional[StepCacheConfig] = None
     data_proxy_config: DataProxyConfig = Field(default_factory=DataProxyConfig)
 
     # Request defaults.
@@ -138,6 +162,12 @@ class EvaluationConfig(_PathsModel):
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"{info.field_name} must be a positive finite number, got {value}")
         return value
+
+    @model_validator(mode="after")
+    def _check_step_cache(self):
+        if self.step_cache is not None and self.step_cache.steps[-1] >= self.num_inference_steps:
+            raise ValueError(f"step_cache skips step {self.step_cache.steps[-1]} of {self.num_inference_steps} (from 0)")
+        return self
 
 
 class Magi2Config(BaseModel):

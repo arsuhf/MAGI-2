@@ -27,7 +27,7 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 
-from inference.common.magi2_config import Magi2Config
+from inference.common.magi2_config import Magi2Config, StepCacheConfig
 from inference.infra import parallel
 from inference.infra.checkpoint import load_model
 from inference.model.ear_vae import AudioVAE
@@ -47,6 +47,7 @@ from .references import (
     prepare_reference_video,
     split_groups,
 )
+from .step_cache import StepCache
 
 # Generated (width, height) per resolution and aspect ratio.
 SIZES = {
@@ -181,12 +182,15 @@ def denoise(
     steps: int,
     video_shift: float,
     audio_shift: float,
+    step_cache: Optional[StepCacheConfig] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Euler from noise video [C, T, H, W] / audio [A, 64] on the shifted schedules, every step
-    x <- x - v(x, t) (t - t_next). ``first_frame`` [C, 1, H, W] (image-to-video) is held clean at time 0."""
+    x <- x - v(x, t) (t - t_next). ``first_frame`` [C, 1, H, W] (image-to-video) is held clean at time 0. The steps of
+    ``step_cache`` do not run the model: their v is predicted from the steps before."""
     schedule = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32)
     video_ts, audio_ts = _shift(schedule, video_shift), _shift(schedule, audio_shift)
     T = video.shape[1]
+    cache = StepCache(step_cache)
 
     def hold(x: torch.Tensor) -> torch.Tensor:
         return x if first_frame is None else torch.cat([first_frame.to(x), x[:, 1:]], dim=1)
@@ -196,7 +200,11 @@ def denoise(
         video_t = video_ts[i].repeat(T)
         if first_frame is not None:
             video_t[0] = 0
-        v_video, v_audio = seq.forward(model, video, video_t, audio, audio_t=float(audio_ts[i]))
+        velocity = cache.predict(i)
+        if velocity is None:
+            velocity = seq.forward(model, video, video_t, audio, audio_t=float(audio_ts[i]))
+            cache.keep(velocity)
+        v_video, v_audio = velocity
         video = hold(video - v_video * (video_ts[i] - video_ts[i + 1]).to(video.device))
         audio = audio - v_audio * (audio_ts[i] - audio_ts[i + 1]).to(audio.device)
     return video, audio
@@ -357,6 +365,7 @@ class Magi2Pipeline:
             steps=ec.num_inference_steps,
             video_shift=ec.shift,
             audio_shift=ec.audio_shift,
+            step_cache=ec.step_cache,
         )
         del seq
         print_mem_info_rank_0("[magi2] denoising done")

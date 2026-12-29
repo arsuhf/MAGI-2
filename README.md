@@ -6,8 +6,8 @@
 
 MAGI-2 is an audio-video generation model: from a text prompt, optionally with a first-frame image or reference
 images / videos / audio, it generates a 540p or 720p video at 25 or 12.5 fps together with its sound.
-Higgsfield AI’s fork of [SandAI’s MAGI-2 inference code](https://github.com/SandAI-org/MAGI-2) adds MXFP8 attention
-and fused kernels for mixture-of-experts layers.
+Higgsfield AI’s fork of [SandAI’s MAGI-2 inference code](https://github.com/SandAI-org/MAGI-2) adds MXFP8 attention,
+fused kernels for mixture-of-experts layers and step skipping; see [Speed](#speed).
 
 ## Requirements
 
@@ -108,6 +108,29 @@ bash scripts/run_demo.sh
 Common options: `--resolution 720p|540p` (default 720p), `--fps 25|12.5` (default 25), `--seconds` (clip length), `--aspect-ratio 16:9|9:16|4:3|3:4|1:1|21:9`, `--seed`, `--samples` (a
 JSON list of requests, run with one model load) and `--video-decoder wan|turbo` (default `wan`, the Wan2.2
 VAE's decoder; `turbo` decodes with Turbo-VAED instead).
+
+## Speed
+
+Three optimizations are on by default in [`configs/magi2.json`](configs/magi2.json):
+
+| Optimization | Setting | Changes the output |
+| --- | --- | --- |
+| **DeCo-Attention, MXFP8.** Q and K as MXFP8, V as FP8, with the first-order error of the quantized scores added back. In every layer but the first and the last | `arch_config.mxfp8_attention`: `deco`, or `cudnn` for cuDNN's MXFP8 kernels | slightly |
+| **Fused experts.** SGLang's kernels for the routing and the grouped GEMMs of the routed experts | `arch_config.expert_kernels`: `sglang`, or `quack` | rounding only |
+| **Step skipping.** 6 of the 16 denoising steps (7, 8, 9, 11, 12 and 14) do not run the transformer; their velocity is predicted from the last two that did | `evaluation_config.step_cache`: the steps and their factors, or `null`; `--all-steps` on the command line | slightly |
+
+Seconds for a 10 s clip at 720p and 25 fps on 8x B200, from the request to the mp4 in a warm process:
+
+| | cuDNN MXFP8 and Quack | DeCo and SGLang kernels, `--all-steps` | With step skipping (default) |
+| --- | --- | --- | --- |
+| `assets/sample_000` (image to video) | 141 | 106 | 90 |
+| `assets/sample_001` (image to video) | 132 | 110 | 74 |
+
+Small details of a clip differ between these modes at the same seed. With step skipping, fine contours can turn softer for a few frames in fast
+motion; use `--all-steps` where that matters.
+
+The step skipping is fitted to the default schedule: 16 steps with the shifts 7 and 3. Set `step_cache` to `null` if you change them. The first
+clip after a start is slower, because the kernels are compiled.
 
 Prompts are used exactly as given, and inference sends nothing to an outside service. The model works best with long,
 detailed captions, like the prompts in [`assets/`](assets). To rewrite a short prompt into one with an LLM of your choice

@@ -37,7 +37,6 @@ from torch import nn
 from inference.common.magi2_config import ModelConfig, MoEConfig
 from inference.infra import parallel
 from inference.model.mhc import tile_pre, tile_post
-from inference.model.sdpa_mxfp8 import CudnnMxfp8Sdpa, quantize_qkv
 
 # The compiled helpers see a new shape per modality split and clip length; past the limit (8) they run eagerly.
 torch._dynamo.config.recompile_limit = 64
@@ -190,6 +189,9 @@ def _free_mxfp8() -> None:
 
 
 def attention_with_sinks_mxfp8(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor, valid: int):
+    """:func:`attention_with_sinks` on cuDNN's MXFP8 kernels."""
+    from inference.model.sdpa_mxfp8 import CudnnMxfp8Sdpa, quantize_qkv
+
     global _mxfp8
     if _mxfp8 is None:
         _mxfp8 = CudnnMxfp8Sdpa()
@@ -199,14 +201,40 @@ def attention_with_sinks_mxfp8(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
     return torch.cat([out[0], out.new_zeros(S - valid, H, D)])
 
 
+# The shortest sequence worth DeCo's preparation, and the rows its sinks are applied to at a time (in fp32).
+DECO_MIN_ROWS, _SINK_ROWS = 8192, 1 << 16
+
+
+def attention_with_sinks_deco(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor, valid: int):
+    """:func:`attention_with_sinks` on the MXFP8 kernels of DeCo-Attention (TensorRT-LLM): Q and K as MXFP8, V as FP8, and
+    the first-order error of the quantized scores added back in a few extra channels. A sink is one more softmax logit
+    without a value, so it only scales a row by its softmax mass, ``sigmoid(lse - sink)``, outside the kernel."""
+    S, H, D = q.shape
+    if valid < DECO_MIN_ROWS:
+        return attention_with_sinks(q, k, v, sinks, valid)
+    import inference.third_party  # noqa: F401
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import run_attention
+
+    out, lse = run_attention(
+        q[None, :valid], k[None, :valid], v[None, :valid], qk="mxfp8", qk_smoothing=True, with_lse=True,
+        q_sample_rate=1 / 64, k_sample_rate=1 / 64, min_sample_rows=1024,
+    )
+    out, lse = out[0], lse[0]
+    for a in range(0, valid, _SINK_ROWS):
+        rows = slice(a, min(a + _SINK_ROWS, valid))
+        out[rows] = (out[rows].float() * torch.sigmoid(lse[:, rows].T - sinks.float())[..., None]).to(out.dtype)
+    return torch.cat([out, out.new_zeros(S - valid, H, D)])
+
+
+ATTENTION = {"bf16": attention_with_sinks, "cudnn": attention_with_sinks_mxfp8, "deco": attention_with_sinks_deco}
 
 
 class Attention(nn.Module):
-    def __init__(self, config: ModelConfig, num_modality: int, mxfp8: bool = False) -> None:
+    def __init__(self, config: ModelConfig, num_modality: int, kernel: str = "bf16") -> None:
         super().__init__()
         hidden, D = config.hidden_size, config.head_dim
         self.num_heads_q, self.num_heads_kv, self.head_dim = config.num_heads_q, config.num_heads_kv, D
-        self.attend = attention_with_sinks_mxfp8 if mxfp8 else attention_with_sinks
+        self.attend = ATTENTION[kernel]
         self.q_size, self.kv_size = self.num_heads_q * D, self.num_heads_kv * D
         self.pre_norm = RMSNorm(hidden, num_modality)
         self.linear_g = QuackGroupedGemm(hidden, self.num_heads_q, num_modality, dtype=torch.float32)
@@ -260,8 +288,9 @@ class MultiHeadMoE(nn.Module):
     Expert parallel: the heads, padded with zero heads to a multiple of the world size, are split over the ranks; the
     router holds every head, the expert weights only this rank's heads."""
 
-    def __init__(self, hidden: int, config: MoEConfig) -> None:
+    def __init__(self, hidden: int, config: MoEConfig, kernels: str = "sglang") -> None:
         super().__init__()
+        self.kernels = kernels
         ws, r = parallel.world_size(), parallel.rank()
         if hidden % config.num_heads:
             raise ValueError(f"MoE hidden {hidden} does not split into {config.num_heads} heads")
@@ -350,15 +379,40 @@ class MultiHeadMoE(nn.Module):
             out.index_put_((idx.long(),), y.float() * weights[r0:r1, None], accumulate=True)
         return out.view(S, lH, d).to(x.dtype)
 
-    
-    
+    def _sglang_experts(self, x: torch.Tensor) -> torch.Tensor:
+        """:meth:`_route` and :meth:`_experts` on SGLang's kernels (Triton / Gluon), one local head at a time: the same
+        experts and arithmetic, but a row adds its experts up in the order of their numbers, not of their scores."""
+        if not self.gate_up_interleaved:
+            raise RuntimeError("call interleave_gate_up_() after loading the expert weights")
+        import inference.third_party  # noqa: F401
+        from sglang.kernels.ops.diffusion.gemm.magi2_moe_triton import magi2_moe_bf16_ranked
+        from sglang.kernels.ops.diffusion.routing.magi2_route_triton import magi2_route_post_exact
+
+        E, lH = self.num_experts, x.shape[1]
+        nh = max(0, min(lH, self.num_heads - self.head_start))  # local heads that are not padding
+        out = torch.zeros_like(x) if nh < lH else torch.empty_like(x)
+        if nh == 0:
+            return out
+        rows = slice(self.head_start * E, (self.head_start + nh) * E)
+        gate, bias = self.router.weight[rows].view(nh, E, self.d_head), self.router.expert_bias[rows].view(nh, E)
+        logits = torch.bmm(x[:, :nh].transpose(0, 1).float(), gate.transpose(1, 2))
+        ids, probs, ranks, counts = magi2_route_post_exact(logits, bias, self.top_k, self.route_scale, True, 1e-12)
+        del logits
+        for h in range(nh):
+            own = slice(h * E, (h + 1) * E)
+            magi2_moe_bf16_ranked(
+                x[:, h], ids[h], ranks[h], counts[h], probs[h], self.W_gate_up[own], self.W_down[own], 1.702, 7.0,
+                round_gu_bf16=True, out=out[:, h], base_mode=True,
+            )
+        return out
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         s = x.shape[0]
         heads = x.view(s, self.num_heads, self.d_head)
         if self.padded_heads > self.num_heads:
             heads = torch.cat([heads, heads.new_zeros(s, self.padded_heads - self.num_heads, self.d_head)], dim=1)
         heads = parallel.seq_to_head(heads)
-        out = self._experts(heads, *self._route(heads))
+        out = self._sglang_experts(heads) if self.kernels == "sglang" else self._experts(heads, *self._route(heads))
         out = parallel.head_to_seq(out)
         return out[:, : self.num_heads].reshape(s, -1)
 
@@ -374,7 +428,7 @@ class MoELayer(nn.Module):
         self.pre_norm = RMSNorm(hidden, NUM_MODALITY)
         self.split_linear = QuackGroupedGemm(hidden, mid)
         self.merge_linear = QuackGroupedGemm(mid, hidden)
-        self.moe_mlp = MultiHeadMoE(mid, moe)
+        self.moe_mlp = MultiHeadMoE(mid, moe, config.expert_kernels)
         shared, specific = moe.shared_expert_intermediate_size, moe.modality_specific_expert_intermediate_size
         self.shared_gate_up_proj = QuackGroupedGemm(hidden, 2 * shared)
         self.shared_down_proj = QuackGroupedGemm(shared, hidden)
@@ -447,7 +501,8 @@ class TransformerLayer(nn.Module):
         n, c = config.mhc_config.num_stream, config.hidden_size
         self.n = n
         # MXFP8 attention, except bf16 in the first and last layers.
-        self.attention = Attention(config, num_modality, mxfp8=0 < layer_idx < config.num_layers - 1)
+        inner = 0 < layer_idx < config.num_layers - 1
+        self.attention = Attention(config, num_modality, kernel=config.mxfp8_attention if inner else "bf16")
         if layer_idx in config.moe_config.moe_layers:
             self.mlp = MoELayer(config)
         else:
