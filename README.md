@@ -124,7 +124,7 @@ while the layers in between are computed.
 | --- | --- | --- |
 | GPU | One RTX PRO 6000 Blackwell (96 GB) with nothing else running on it: long clips use nearly all of its memory | Server Edition, driver 580.196.07 |
 | Host memory | 214 GiB, of which the process takes about 194 GiB. With less, lower `ram_layers` ([settings](#settings)) | 214 GiB, no swap |
-| Disk space | 325 GB for the checkpoints, and 56 GB more while you convert the text encoder | |
+| Disk space | 325 GB for the checkpoints, and 56 GB more if you convert the text encoder yourself | |
 | Disk speed | 28 to 56 GB are read per denoising step, more for longer clips. A local NVMe disk of 3 GB/s or more should keep this from limiting all but the shortest clips | 0.6 GB/s |
 | Software | Linux, Python 3.12, Git LFS, and `nvcc` of a CUDA 13 toolkit on the `PATH` | Ubuntu 24.04, CUDA toolkit 13.4 |
 
@@ -145,6 +145,26 @@ pip check && nvcc --version
 
 ### 2. Download the checkpoints
 
+[Install the Higgsfield CLI](#1-install-the-cli), then run from the repository root:
+
+```bash
+higgs auth login
+higgs download magi-2-for-consumer-gpu --local-dir .
+```
+
+[Signing in](#2-sign-in) takes a Higgsfield API key. Repeat the download command to resume.
+[`configs/magi2_1gpu.json`](configs/magi2_1gpu.json) reads the weights from these folders:
+
+| Folder | Weights |
+| --- | --- |
+| `ckpt/base/` | MAGI-2 with INT4 experts, and `audio_latent_stats.safetensors` |
+| `ckpt/text_encoder_mxfp8/` | The Qwen3.5-27B text encoder in MXFP8 |
+| `ckpt/vae/`, `ckpt/ear_vae/` | The Wan2.2 VAE and εar-VAE |
+
+If the weights are on another disk, use its path instead of `ckpt` and set `export MAGI2_CKPT_ROOT=/path/to/ckpt`.
+
+#### From Hugging Face instead
+
 The experts come from [RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) (291 GB instead of 899 GB). They
 go in `ckpt/base/`, in place of the bf16 weights. From the repository root:
 
@@ -163,8 +183,6 @@ afterwards.
 ```bash
 python -m inference.model.text_encoder_mxfp8 ckpt/text_encoder ckpt/text_encoder_mxfp8
 ```
-
-If the weights are on another disk, use its path instead of `ckpt` and set `export MAGI2_CKPT_ROOT=/path/to/ckpt`.
 
 ### 3. Generate
 
