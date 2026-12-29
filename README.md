@@ -247,9 +247,12 @@ In `evaluation_config.offload` of [`configs/magi2_1gpu.json`](configs/magi2_1gpu
 
 ### Differences from 8 GPUs
 
-The kernels of DeCo-Attention and SGLang's bf16 experts in this repository are for data-center GPUs: here attention runs
-on cuDNN's MXFP8 kernels, the experts on Quack's. DeCo-Attention has kernels for this GPU too, with Q and K as NVFP4
-instead of MXFP8, but they are not included. The same seed gives a slightly different clip than on 8 GPUs.
+DeCo-Attention with MXFP8 Q and K and SGLang's bf16 experts run on data-center GPUs only: here attention runs on cuDNN's
+MXFP8 kernels, the experts on Quack's. The same seed gives a slightly different clip than on 8 GPUs.
+
+DeCo-Attention has kernels for this GPU with Q and K as NVFP4. They are experimental: they compile, but have not been
+tested on the GPU yet. To try them, set `arch_config.mxfp8_attention` in `configs/magi2_1gpu.json` to `deco_nvfp4` (V as
+FP8) or `deco_nvfp4_nvfp4` (V as NVFP4 too) instead of `cudnn`.
 
 ## Speed
 

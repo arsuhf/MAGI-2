@@ -83,9 +83,10 @@ class ModelConfig(BaseModel):
     mm_layers: list[int] = Field(default_factory=lambda: [0, 1, 38, 39])
     # Positions carry a fourth, text-order axis next to (t, h, w).
     use_multimodal_rope: bool = True
-    # Kernels of the MXFP8 attention (every layer but the first and the last): NVIDIA's DeCo-Attention, which adds the
-    # first-order quantization error of the scores back, or cuDNN's.
-    mxfp8_attention: Literal["deco", "cudnn"] = "deco"
+    # Kernels of the quantized attention (every layer but the first and the last): cuDNN's MXFP8 ones, or NVIDIA's
+    # DeCo-Attention, which adds the first-order quantization error of the scores back. deco: Q and K as MXFP8, V as FP8
+    # (data-center GPUs only). deco_nvfp4: Q and K as NVFP4, V as FP8. deco_nvfp4_nvfp4: all as NVFP4 (RTX PRO 6000 only).
+    mxfp8_attention: Literal["deco", "deco_nvfp4", "deco_nvfp4_nvfp4", "cudnn"] = "deco"
     # Kernels of the routed experts: SGLang's fused routing and grouped GEMMs, or Quack's grouped GEMMs.
     expert_kernels: Literal["sglang", "quack"] = "sglang"
     mhc_config: MHCConfig = Field(default_factory=MHCConfig)

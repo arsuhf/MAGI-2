@@ -268,10 +268,14 @@ def attention_with_sinks_mxfp8(qkv: list[torch.Tensor], sinks: torch.Tensor, val
 DECO_MIN_ROWS, _SINK_ROWS = 8192, 1 << 16
 
 
-def attention_with_sinks_deco(qkv: list[torch.Tensor], sinks: torch.Tensor, valid: int) -> torch.Tensor:
-    """:func:`attention_with_sinks` on the MXFP8 kernels of DeCo-Attention (TensorRT-LLM): Q and K as MXFP8, V as FP8, and
-    the first-order error of the quantized scores added back in a few extra channels. A sink is one more softmax logit
-    without a value, so it only scales a row by its softmax mass, ``sigmoid(lse - sink)``, outside the kernel."""
+def attention_with_sinks_deco(
+    qkv: list[torch.Tensor], sinks: torch.Tensor, valid: int, qk: str = "mxfp8", pv: str = "fp8"
+) -> torch.Tensor:
+    """:func:`attention_with_sinks` on the kernels of DeCo-Attention (TensorRT-LLM): Q and K in the format ``qk``, P and V
+    in ``pv``, and the first-order error of the quantized scores added back in a few extra channels. A sink is one more
+    softmax logit without a value, so it only scales a row by its softmax mass, ``sigmoid(lse - sink)``, outside the
+    kernel. The formats of a GPU: Q and K as MXFP8 or NVFP4 and V as FP8 on B200, GB300 and Rubin; Q and K as NVFP4 and V
+    as FP8 or NVFP4 on RTX PRO 6000."""
     q, k, v = qkv
     S = q.shape[0]
     if valid < DECO_MIN_ROWS:
@@ -280,7 +284,7 @@ def attention_with_sinks_deco(qkv: list[torch.Tensor], sinks: torch.Tensor, vali
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import run_attention
 
     out, lse = run_attention(
-        q[None, :valid], k[None, :valid], v[None, :valid], qk="mxfp8", qk_smoothing=True, with_lse=True,
+        q[None, :valid], k[None, :valid], v[None, :valid], qk=qk, pv=pv, qk_smoothing=True, with_lse=True,
         q_sample_rate=1 / 64, k_sample_rate=1 / 64, min_sample_rows=1024,
     )
     out, lse = out[0], lse[0]
@@ -290,7 +294,13 @@ def attention_with_sinks_deco(qkv: list[torch.Tensor], sinks: torch.Tensor, vali
     return _pad(out, S)
 
 
-ATTENTION = {"bf16": attention_with_sinks, "cudnn": attention_with_sinks_mxfp8, "deco": attention_with_sinks_deco}
+ATTENTION = {
+    "bf16": attention_with_sinks,
+    "cudnn": attention_with_sinks_mxfp8,
+    "deco": attention_with_sinks_deco,
+    "deco_nvfp4": functools.partial(attention_with_sinks_deco, qk="nvfp4"),
+    "deco_nvfp4_nvfp4": functools.partial(attention_with_sinks_deco, qk="nvfp4", pv="nvfp4"),
+}
 
 
 class Attention(nn.Module):
