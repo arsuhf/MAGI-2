@@ -16,17 +16,8 @@ fused kernels for mixture-of-experts layers and step skipping; see [Speed](#spee
 - About 1.03 TB of free disk space for the checkpoints, plus space for the Docker image and outputs.
 - A Linux x86-64 host with Docker, NVIDIA GPU support, Git LFS, Bash and curl.
 
-### One RTX PRO 6000
-
-With INT4 experts, streamed from host memory and disk, MAGI-2 also runs on [one 96 GB GPU](#one-96-gb-gpu):
-
-| | Needed | Tested with |
-| --- | --- | --- |
-| GPU | One RTX PRO 6000 Blackwell (96 GB) with nothing else running on it: long clips use nearly all of its memory | Server Edition, driver 580.196.07 |
-| Host memory | 214 GiB, of which the process takes about 194 GiB. With less, lower `offload.ram_layers`: each step down saves 7 GB and reads 7 GB more from disk per denoising step | 214 GiB, no swap |
-| Disk space | 325 GB for the checkpoints, and 56 GB more while you convert the text encoder | |
-| Disk speed | 28 to 56 GB are read per denoising step, more for longer clips. A local NVMe disk of 3 GB/s or more should keep this from limiting all but the shortest clips | 0.6 GB/s, which limits clips of up to 5 s at 720p and 15 s at 540p, 12.5 fps |
-| Software | Linux, Python 3.12 and the versions of [`requirements.lock`](requirements.lock) | Ubuntu 24.04, in a virtual environment; the Docker image is not tested on this GPU |
+MAGI-2 also runs on a single 96 GB GPU, more slowly: see [One RTX PRO 6000](#one-rtx-pro-6000), which has its own
+requirements, checkpoints and commands.
 
 ## Get the code
 
@@ -77,24 +68,6 @@ higgs download magi-2 ckpt/ --local-dir /data/magi2-weights
 export MAGI2_CKPT_ROOT=/data/magi2-weights/ckpt
 ```
 
-### Checkpoints for one 96 GB GPU
-
-[`configs/magi2_1gpu.json`](configs/magi2_1gpu.json) needs the INT4 experts of
-[RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) (291 GB instead of 899 GB) in `base/`, in place of the
-bf16 weights, and the text encoder converted to MXFP8 (29 GB instead of 56 GB):
-
-```bash
-hf download RadixArk/MAGI-2-INT4 --include "v1/MAGI-2-int4/base/*" --local-dir ckpt/int4
-mv ckpt/int4/v1/MAGI-2-int4/base ckpt/base
-hf download sand-ai/MAGI-2 audio_latent_stats.safetensors --local-dir ckpt/base
-hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ckpt/vae
-hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir ckpt/ear_vae
-hf download Qwen/Qwen3.5-27B --local-dir ckpt/text_encoder
-python -m inference.model.text_encoder_mxfp8 ckpt/text_encoder ckpt/text_encoder_mxfp8   # on the GPU, once
-```
-
-`ckpt/text_encoder/` can be deleted after the conversion.
-
 ## Build and run with Docker
 
 The [Dockerfile](Dockerfile) installs PyTorch 2.16 (CUDA 13.2) and the dependencies in
@@ -139,18 +112,94 @@ Common options: `--resolution 720p|540p` (default 720p), `--fps 25|12.5` (defaul
 JSON list of requests, run with one model load) and `--video-decoder wan|turbo` (default `wan`, the Wan2.2
 VAE's decoder; `turbo` decodes with Turbo-VAED instead).
 
-### One 96 GB GPU
+## One RTX PRO 6000
 
-[`configs/magi2_1gpu.json`](configs/magi2_1gpu.json) runs MAGI-2 on one RTX PRO 6000 ([requirements](#one-rtx-pro-6000),
-[checkpoints](#checkpoints-for-one-96-gb-gpu)). Of the 36 layers' INT4 experts (7.05 GB each), 28 stay in host memory, as
-many as fit on the GPU, and the rest are read from disk at every step, while the layers in between are computed. Clips of
-up to 433k tokens fit: 15 s at 720p and 25 fps with reference images and videos.
+[`configs/magi2_1gpu.json`](configs/magi2_1gpu.json) runs MAGI-2 on one 96 GB GPU with INT4 experts. Of the 36 layers'
+experts (7.05 GB each), 28 stay in host memory, as many as fit on the GPU, and the rest are read from disk at every step,
+while the layers in between are computed.
+
+### What you need
+
+| | Needed | Tested with |
+| --- | --- | --- |
+| GPU | One RTX PRO 6000 Blackwell (96 GB) with nothing else running on it: long clips use nearly all of its memory | Server Edition, driver 580.196.07 |
+| Host memory | 214 GiB, of which the process takes about 194 GiB. With less, lower `ram_layers` ([settings](#settings)) | 214 GiB, no swap |
+| Disk space | 325 GB for the checkpoints, and 56 GB more while you convert the text encoder | |
+| Disk speed | 28 to 56 GB are read per denoising step, more for longer clips. A local NVMe disk of 3 GB/s or more should keep this from limiting all but the shortest clips | 0.6 GB/s |
+| Software | Linux, Python 3.12, Git LFS, and `nvcc` of a CUDA 13 toolkit on the `PATH` | Ubuntu 24.04, CUDA toolkit 13.4 |
+
+### 1. Install
+
+This setup is tested in a virtual environment, not yet in the Docker image. After [getting the code](#get-the-code), with
+`git lfs pull`:
 
 ```bash
-bash scripts/run_1gpu.sh                            # the demo batch; skips the clips that exist
-RESOLUTION=540p FPS=12.5 SAMPLES=my_samples.json bash scripts/run_1gpu.sh
-python -m inference.pipeline.entry --config configs/magi2_1gpu.json --prompt "..." --seconds 5
+python3.12 -m venv ~/.venv && source ~/.venv/bin/activate
+pip install pip==26.2.2
+pip install --no-deps -r requirements.lock
+pip install --no-deps --no-index wheels/causal_conv1d-1.7.0-cp312-cp312-linux_x86_64.whl
+pip install --no-deps --no-build-isolation \
+    "quack-kernels @ git+https://github.com/Dao-AILab/quack.git@41b9b43444dc568991a4ca0542eb769d12ac100b"
+pip check && nvcc --version
 ```
+
+### 2. Download the checkpoints
+
+The experts come from [RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) (291 GB instead of 899 GB). They
+go in `ckpt/base/`, in place of the bf16 weights. From the repository root:
+
+```bash
+hf download RadixArk/MAGI-2-INT4 --include "v1/MAGI-2-int4/base/*" --local-dir ckpt/int4
+mv ckpt/int4/v1/MAGI-2-int4/base ckpt/base
+hf download sand-ai/MAGI-2 audio_latent_stats.safetensors --local-dir ckpt/base
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ckpt/vae
+hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir ckpt/ear_vae
+hf download Qwen/Qwen3.5-27B --local-dir ckpt/text_encoder
+```
+
+Then convert the text encoder to MXFP8 once, on the GPU (29 GB instead of 56 GB). `ckpt/text_encoder/` can be deleted
+afterwards.
+
+```bash
+python -m inference.model.text_encoder_mxfp8 ckpt/text_encoder ckpt/text_encoder_mxfp8
+```
+
+If the weights are on another disk, use its path instead of `ckpt` and set `export MAGI2_CKPT_ROOT=/path/to/ckpt`.
+
+### 3. Generate
+
+Start with a short clip, to see that everything works:
+
+```bash
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+python -m inference.pipeline.entry --config configs/magi2_1gpu.json --output output/ \
+    --prompt-file assets/sample_000.txt --resolution 540p --fps 12.5 --seconds 3
+```
+
+`--image`, `--reference-groups` and the other [options](#inference) work as on 8 GPUs.
+
+For several clips, list them in a JSON file. The models are then loaded once, and clips that exist are skipped, so an
+interrupted batch goes on where it stopped:
+
+```json
+[
+  {"name": "beach", "prompt_file": "prompts/beach.txt", "seconds": 5},
+  {"name": "portrait", "prompt": "...", "image": "first_frame.png", "seconds": 10, "aspect_ratio": "9:16"},
+  {"name": "room", "prompt": "ref_1 walks into the room of ref_2 ...", "seconds": 15,
+   "reference_groups": [{"image_path": "person.png"}, {"video_path": "room.mp4", "audio_path": "room.mp4"}]}
+]
+```
+
+```bash
+SAMPLES=my_samples.json OUTPUT_DIR=output/mine bash scripts/run_1gpu.sh                            # 720p, 25 fps
+SAMPLES=my_samples.json OUTPUT_DIR=output/mine_540p RESOLUTION=540p FPS=12.5 bash scripts/run_1gpu.sh
+bash scripts/run_1gpu.sh                                                                          # the demo batch
+```
+
+Relative paths start at the repository root. Long clips take an hour or more: run them in `tmux`, so that they survive a
+lost connection.
+
+### How long it takes
 
 Estimated denoising time of a 16:9 clip without references, with step skipping and a disk of 0.6 GB/s:
 
@@ -159,11 +208,48 @@ Estimated denoising time of a 16:9 clip without references, with step skipping a
 | 720p, 25 fps | 8 min | 25 min | 50 min |
 | 540p, 12.5 fps | 8 min | 8 min | 8 min |
 
-The 8 min are the time to read experts from disk, so a faster disk shortens them. `--all-steps` takes 1.6 times as long.
+The 8 min are the time to read experts from disk, so a faster disk shortens them. On top come about 4 min to load the
+models, once per run, and 3 to 4 min for the first step, which reads all the experts. `--all-steps`, which also works
+after `run_1gpu.sh`, runs all 16 steps instead of 10. References add tokens, and with them time; clips of up to 433k tokens
+fit, which is 15 s at 720p and 25 fps with an image and a video as references.
+
+After each clip, a line like this one tells what limited it:
+
+```
+[offload] waited for experts 135.36, 39.65, 40.16, ... s per step; read 676 GB from disk at 0.62 GB/s; peak GPU memory 86.8 GB
+```
+
+If the wait is most of a step, the disk is the limit: a faster disk or more `ram_layers` helps. If it is near zero, the GPU
+is the limit, and only a shorter or smaller clip is faster.
+
+### Settings
+
+In `evaluation_config.offload` of [`configs/magi2_1gpu.json`](configs/magi2_1gpu.json):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ram_layers` | 29 | Layers' experts in host memory, 7.05 GB each. Take the available memory, leave about 15 GB for everything else, and divide by 7.05 GB. Each layer less is 7 GB more to read from disk per step |
+| `ram_ring` | 1 | How many of those pass the layers from disk through, instead of keeping one |
+| `gpu_layers` | what fits | Layers' experts on the GPU. By default planned for the longest clip of the run, which is why `run_1gpu.sh` runs the clips over 10 s on their own (`SPLIT`) |
+| `gpu_ring` | 2 | How many of those pass the other layers through |
+
+### If something goes wrong
+
+| What you see | What to do |
+| --- | --- |
+| `... tokens need about ... GB ...: ask for a shorter or smaller clip` | Check with `nvidia-smi` that nothing else uses the GPU. If nothing does, the clip is too long: shorten it, or use fewer references or 540p |
+| The process is killed without a message | The host ran out of memory: lower `ram_layers` |
+| `No such file or directory: '.../ckpt/...'` | Set `MAGI2_CKPT_ROOT` to the directory with the weights |
+| `expert_weights int4 needs an INT4 checkpoint ...` or `... tensors missing from ...` | `base/` holds the bf16 weights or an incomplete download: check it with `sha256sum -c SHA256SUMS` in `base/` |
+| pip does not accept the `causal_conv1d` wheel | It is still a Git LFS pointer of 134 bytes: run `git lfs pull` |
+| `MXFP8 SDPA is only supported on Blackwell Data Center architectures` | Nothing: cuDNN goes on with another engine that works on this GPU |
+| `nvidia-smi` shows 0% use | Nothing: with short clips the GPU mostly waits for the disk |
+
+### Differences from 8 GPUs
 
 The kernels of DeCo-Attention and SGLang's bf16 experts in this repository are for data-center GPUs: here attention runs
 on cuDNN's MXFP8 kernels, the experts on Quack's. DeCo-Attention has kernels for this GPU too, with Q and K as NVFP4
-instead of MXFP8, but they are not included.
+instead of MXFP8, but they are not included. The same seed gives a slightly different clip than on 8 GPUs.
 
 ## Speed
 
