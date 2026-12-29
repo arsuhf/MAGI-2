@@ -24,7 +24,7 @@ requirements, checkpoints and commands.
 Clone the repository on the host and fetch the `causal_conv1d` wheel required by the Docker build.
 
 ```bash
-git clone https://github.com/higgsfield-ai/MAGI-2.git
+git clone --branch rtx-6000-pro --single-branch https://github.com/higgsfield-ai/MAGI-2.git
 cd MAGI-2
 git lfs install --local
 git lfs pull
@@ -52,7 +52,7 @@ higgs auth login
 Create a [Higgsfield API key](https://open.higgsfield.ai/api-keys) and paste the full `id:secret` at the prompt.
 On a server without a system keyring, skip `higgs auth login` and set `HIGGSFIELD_API_KEY` through your secret manager.
 
-### 3. Download the weights
+### 3. Download the BF16 weights for eight GPUs
 
 ```bash
 higgs download magi-2 ckpt/ --local-dir .
@@ -124,7 +124,7 @@ while the layers in between are computed.
 | --- | --- | --- |
 | GPU | One RTX PRO 6000 Blackwell (96 GB) with nothing else running on it: long clips use nearly all of its memory | Server Edition, driver 580.196.07 |
 | Host memory | 214 GiB, of which the process takes about 194 GiB. With less, lower `ram_layers` ([settings](#settings)) | 214 GiB, no swap |
-| Disk space | 325 GB for the checkpoints, and 56 GB more if you convert the text encoder yourself | |
+| Disk space | 380 GB for the full Higgs CLI download, plus space for outputs | |
 | Disk speed | 28 to 56 GB are read per denoising step, more for longer clips. A local NVMe disk of 3 GB/s or more should keep this from limiting all but the shortest clips | 0.6 GB/s |
 | Software | Linux, Python 3.12, Git LFS, and `nvcc` of a CUDA 13 toolkit on the `PATH` | Ubuntu 24.04, CUDA toolkit 13.4 |
 
@@ -145,11 +145,12 @@ pip check && nvcc --version
 
 ### 2. Download the checkpoints
 
-[Install the Higgsfield CLI](#1-install-the-cli), then run from the repository root:
+Use a separate checkout for Magi-2 Local so the single-GPU weights stay separate from the eight-GPU weights.
+[Install the Higgsfield CLI](#1-install-the-cli) (v0.4.0 or later), then run from the repository root:
 
 ```bash
 higgs auth login
-higgs download magi-2-for-consumer-gpu --local-dir .
+higgs download magi-2-local --local-dir .
 ```
 
 [Signing in](#2-sign-in) takes a Higgsfield API key. Repeat the download command to resume.
@@ -162,27 +163,6 @@ higgs download magi-2-for-consumer-gpu --local-dir .
 | `ckpt/vae/`, `ckpt/ear_vae/` | The Wan2.2 VAE and εar-VAE |
 
 If the weights are on another disk, use its path instead of `ckpt` and set `export MAGI2_CKPT_ROOT=/path/to/ckpt`.
-
-#### From Hugging Face instead
-
-The experts come from [RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) (291 GB instead of 899 GB). They
-go in `ckpt/base/`, in place of the bf16 weights. From the repository root:
-
-```bash
-hf download RadixArk/MAGI-2-INT4 --include "v1/MAGI-2-int4/base/*" --local-dir ckpt/int4
-mv ckpt/int4/v1/MAGI-2-int4/base ckpt/base
-hf download sand-ai/MAGI-2 audio_latent_stats.safetensors --local-dir ckpt/base
-hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ckpt/vae
-hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir ckpt/ear_vae
-hf download Qwen/Qwen3.5-27B --local-dir ckpt/text_encoder
-```
-
-Then convert the text encoder to MXFP8 once, on the GPU (29 GB instead of 56 GB). `ckpt/text_encoder/` can be deleted
-afterwards.
-
-```bash
-python -m inference.model.text_encoder_mxfp8 ckpt/text_encoder ckpt/text_encoder_mxfp8
-```
 
 ### 3. Generate
 
