@@ -8,10 +8,16 @@ A checkpoint is a directory of ``*.safetensors`` shards holding every tensor who
 and the ``model.safetensors.index.json`` mapping each name to its shard. The MoE expert tensors hold every head,
 head-major ([num_heads * num_experts, ...]); each rank reads only its heads' rows
 (:class:`inference.model.magi2.MultiHeadMoE`), and the heads padded for expert parallelism are zeros.
+
+The experts may instead be GPTQ INT4 (RadixArk/MAGI-2-INT4), streamed as they are while the model runs
+(:mod:`inference.infra.offload`). For each of ``w13`` (W_gate_up, its gate and up rows interleaved) and ``w2`` (W_down),
+all [num_heads, ...]: ``_q`` two codes per byte, low nibble first, [num_experts * rows, inputs / 2]; ``_s`` and ``_z`` a
+scale and zero point per 64 inputs, [inputs / 64, num_experts * rows]. A weight is (code - zero) * scale.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from collections import defaultdict
@@ -19,7 +25,9 @@ from collections import defaultdict
 import torch
 from safetensors import safe_open
 
-from inference.common.magi2_config import ModelConfig
+from inference.common.magi2_config import ModelConfig, OffloadConfig
+from inference.infra import parallel
+from inference.infra.offload import ExpertStreamer
 from inference.model.magi2 import Magi2Transformer, MultiHeadMoE
 from inference.utils import print_rank_0
 
@@ -61,9 +69,39 @@ def _read(f, model: Magi2Transformer, name: str, target: torch.Tensor) -> torch.
     return rows
 
 
+def _stream_int4_experts_(
+    model: Magi2Transformer, index: dict[str, str], device: torch.device, offload: OffloadConfig, tokens: int
+) -> set[str]:
+    """Have the MoEs take their experts from an :class:`ExpertStreamer`; returns the names of the tensors it reads."""
+    moes, files = [], []
+    for prefix, moe in model.named_modules():
+        if not isinstance(moe, MultiHeadMoE):
+            continue
+        names = {f"{w}_{part}": f"{prefix}.experts.{w}_{part}" for w in ("w13", "w2") for part in "qsz"}
+        paths = {index.get(name) for name in names.values()}
+        if None in paths or len(paths) != 1:
+            raise KeyError(f"expert_weights int4 needs an INT4 checkpoint with the experts of {prefix} in one shard")
+        moes.append(moe)
+        files.append((paths.pop(), names))
+    model.streamer = ExpertStreamer(files, offload, device, tokens)
+    for i, moe in enumerate(moes):
+        moe.stream_experts = functools.partial(model.streamer.experts, i, moe.num_heads)
+    return {name for _, names in files for name in names.values()}
+
+
 @torch.no_grad()
-def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi2Transformer:
-    """Build the model on ``device`` and fill it from ``ckpt_dir``; every parameter and buffer must be found."""
+def load_model(
+    config: ModelConfig,
+    ckpt_dir: str,
+    device: torch.device,
+    offload: OffloadConfig = OffloadConfig(),
+    tokens: int = 0,
+) -> Magi2Transformer:
+    """Build the model on ``device`` and fill it from ``ckpt_dir``; every parameter and buffer must be found. With
+    ``offload``, the INT4 experts are streamed while the model runs instead, with room on the GPU for sequences of
+    ``tokens``."""
+    if offload.enabled and parallel.world_size() > 1:
+        raise ValueError(f"offloading runs on one GPU, not {parallel.world_size()}")
     with torch.device("meta"):
         model = Magi2Transformer(config)
     model.to_empty(device=device)
@@ -87,9 +125,15 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
                         f"{name}: checkpoint {tuple(tensor.shape)} {tensor.dtype}, model {tuple(target.shape)} {target.dtype}"
                     )
                 target.copy_(tensor)
-    for module in model.modules():
-        if isinstance(module, MultiHeadMoE):
-            module.interleave_gate_up_()
-    unused = len(set(index) - set(targets))
-    print_rank_0(f"[magi2] loaded {len(targets)} tensors from {ckpt_dir} ({unused} unused)")
+    streamed = set()
+    if offload.enabled:
+        streamed = _stream_int4_experts_(model, index, device, offload, tokens)
+    else:
+        for module in model.modules():
+            if isinstance(module, MultiHeadMoE):
+                module.interleave_gate_up_()
+    unused = len(set(index) - set(targets) - streamed)
+    print_rank_0(
+        f"[magi2] loaded {len(targets)} tensors from {ckpt_dir} ({len(streamed)} more are streamed, {unused} unused)"
+    )
     return model.eval()

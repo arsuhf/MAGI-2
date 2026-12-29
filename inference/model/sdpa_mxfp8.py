@@ -69,6 +69,25 @@ def quantize_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> dict:
     return {"q": q8, "k": k8, "v": v8, "sfq": (sfq, qm, qk), "sfk": (sfk, km, kk), "sfv": (sfv, vm, vk)}
 
 
+def quantize_qkv_chunked(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rows: int) -> dict:
+    """:func:`quantize_qkv` of sequences of one length, ``rows`` (a multiple of 128) at a time: its fp32 copies are
+    several times the size of the result."""
+    if q.shape[1] != k.shape[1] or q.shape[1] <= rows:
+        return quantize_qkv(q, k, v)
+    out = {name: torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device) for name, x in zip("qkv", (q, k, v))}
+    scales = []
+    for start in range(0, q.shape[1], rows):
+        part = quantize_qkv(*(x[:, start : start + rows] for x in (q, k, v)))
+        for name in "qkv":
+            out[name][:, start : start + rows] = part[name]
+        scales.append([part[name] for name in ("sfq", "sfk", "sfv")])
+    # q and k have a tile of scales per 128 rows, v one per 4 groups of 32 rows.
+    for name, dim, parts in zip(("sfq", "sfk", "sfv"), (2, 2, 3), zip(*scales)):
+        tiles, mn, sf_k = zip(*parts)
+        out[name] = (torch.cat(tiles, dim=dim), *((sum(mn), sf_k[0]) if dim == 2 else (mn[0], sum(sf_k))))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # cuDNN MXFP8 SDPA
 # ---------------------------------------------------------------------------

@@ -16,6 +16,18 @@ fused kernels for mixture-of-experts layers and step skipping; see [Speed](#spee
 - About 1.03 TB of free disk space for the checkpoints, plus space for the Docker image and outputs.
 - A Linux x86-64 host with Docker, NVIDIA GPU support, Git LFS, Bash and curl.
 
+### One RTX PRO 6000
+
+With INT4 experts, streamed from host memory and disk, MAGI-2 also runs on [one 96 GB GPU](#one-96-gb-gpu):
+
+| | Needed | Tested with |
+| --- | --- | --- |
+| GPU | One RTX PRO 6000 Blackwell (96 GB) with nothing else running on it: long clips use nearly all of its memory | Server Edition, driver 580.196.07 |
+| Host memory | 214 GiB, of which the process takes about 194 GiB. With less, lower `offload.ram_layers`: each step down saves 7 GB and reads 7 GB more from disk per denoising step | 214 GiB, no swap |
+| Disk space | 325 GB for the checkpoints, and 56 GB more while you convert the text encoder | |
+| Disk speed | 28 to 56 GB are read per denoising step, more for longer clips. A local NVMe disk of 3 GB/s or more should keep this from limiting all but the shortest clips | 0.6 GB/s, which limits clips of up to 5 s at 720p and 15 s at 540p, 12.5 fps |
+| Software | Linux, Python 3.12 and the versions of [`requirements.lock`](requirements.lock) | Ubuntu 24.04, in a virtual environment; the Docker image is not tested on this GPU |
+
 ## Get the code
 
 Clone the repository on the host and fetch the `causal_conv1d` wheel required by the Docker build.
@@ -65,6 +77,24 @@ higgs download magi-2 ckpt/ --local-dir /data/magi2-weights
 export MAGI2_CKPT_ROOT=/data/magi2-weights/ckpt
 ```
 
+### Checkpoints for one 96 GB GPU
+
+[`configs/magi2_1gpu.json`](configs/magi2_1gpu.json) needs the INT4 experts of
+[RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) (291 GB instead of 899 GB) in `base/`, in place of the
+bf16 weights, and the text encoder converted to MXFP8 (29 GB instead of 56 GB):
+
+```bash
+hf download RadixArk/MAGI-2-INT4 --include "v1/MAGI-2-int4/base/*" --local-dir ckpt/int4
+mv ckpt/int4/v1/MAGI-2-int4/base ckpt/base
+hf download sand-ai/MAGI-2 audio_latent_stats.safetensors --local-dir ckpt/base
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir ckpt/vae
+hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir ckpt/ear_vae
+hf download Qwen/Qwen3.5-27B --local-dir ckpt/text_encoder
+python -m inference.model.text_encoder_mxfp8 ckpt/text_encoder ckpt/text_encoder_mxfp8   # on the GPU, once
+```
+
+`ckpt/text_encoder/` can be deleted after the conversion.
+
 ## Build and run with Docker
 
 The [Dockerfile](Dockerfile) installs PyTorch 2.16 (CUDA 13.2) and the dependencies in
@@ -108,6 +138,32 @@ bash scripts/run_demo.sh
 Common options: `--resolution 720p|540p` (default 720p), `--fps 25|12.5` (default 25), `--seconds` (clip length), `--aspect-ratio 16:9|9:16|4:3|3:4|1:1|21:9`, `--seed`, `--samples` (a
 JSON list of requests, run with one model load) and `--video-decoder wan|turbo` (default `wan`, the Wan2.2
 VAE's decoder; `turbo` decodes with Turbo-VAED instead).
+
+### One 96 GB GPU
+
+[`configs/magi2_1gpu.json`](configs/magi2_1gpu.json) runs MAGI-2 on one RTX PRO 6000 ([requirements](#one-rtx-pro-6000),
+[checkpoints](#checkpoints-for-one-96-gb-gpu)). Of the 36 layers' INT4 experts (7.05 GB each), 28 stay in host memory, as
+many as fit on the GPU, and the rest are read from disk at every step, while the layers in between are computed. Clips of
+up to 433k tokens fit: 15 s at 720p and 25 fps with reference images and videos.
+
+```bash
+bash scripts/run_1gpu.sh                            # the demo batch; skips the clips that exist
+RESOLUTION=540p FPS=12.5 SAMPLES=my_samples.json bash scripts/run_1gpu.sh
+python -m inference.pipeline.entry --config configs/magi2_1gpu.json --prompt "..." --seconds 5
+```
+
+Estimated denoising time of a 16:9 clip without references, with step skipping and a disk of 0.6 GB/s:
+
+| | 5 s | 10 s | 15 s |
+| --- | --- | --- | --- |
+| 720p, 25 fps | 8 min | 25 min | 50 min |
+| 540p, 12.5 fps | 8 min | 8 min | 8 min |
+
+The 8 min are the time to read experts from disk, so a faster disk shortens them. `--all-steps` takes 1.6 times as long.
+
+The kernels of DeCo-Attention and SGLang's bf16 experts in this repository are for data-center GPUs: here attention runs
+on cuDNN's MXFP8 kernels, the experts on Quack's. DeCo-Attention has kernels for this GPU too, with Q and K as NVFP4
+instead of MXFP8, but they are not included.
 
 ## Speed
 

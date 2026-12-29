@@ -26,6 +26,7 @@ import torch.distributed as dist
 from PIL import Image
 
 from inference.infra import parallel
+from inference.model import text_encoder_mxfp8
 from inference.pipeline.references import FFMPEG, MAX_REFERENCE_SECONDS, load_image, media_seconds, video_size
 
 # The conditioning text format, verbatim: changing (or translating) it changes the features.
@@ -106,9 +107,12 @@ def _device_map(gpus: int) -> dict[str, int]:
 
 class JointTextEncoder:
     """Qwen3.5 features of the prompt, read with the reference media in context. The weights stay pinned on the host;
-    while :meth:`encode` runs, the decoder layers are spread over every visible GPU. ``device`` must be ``cuda:0``."""
+    while :meth:`encode` runs, the decoder layers are spread over every visible GPU. ``device`` must be ``cuda:0``.
 
-    def __init__(self, model_path: str, device: torch.device | str) -> None:
+    ``transient``: for a machine short of host memory. The weights go straight to ``device`` and stay there; drop the
+    encoder after use."""
+
+    def __init__(self, model_path: str, device: torch.device | str, transient: bool = False) -> None:
         import transformers
         from transformers import AutoProcessor, Qwen3_5Model
 
@@ -122,17 +126,24 @@ class JointTextEncoder:
         self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
         # Some checkpoints ship the chat template only in tokenizer_config.json.
         self.processor.chat_template = self.processor.chat_template or self.processor.tokenizer.chat_template
-        self.model = Qwen3_5Model.from_pretrained(
-            model_path,
-            dtype=torch.bfloat16,
-            attn_implementation="sdpa",
-            local_files_only=True,
-            device_map=_device_map(parallel.world_size() if dist.is_initialized() else torch.cuda.device_count()),
-        )
+        self.transient = transient
+        device_map = _device_map(1 if transient else parallel.world_size() if dist.is_initialized() else torch.cuda.device_count())
+        if text_encoder_mxfp8.is_mxfp8(model_path):
+            self.model = text_encoder_mxfp8.load(model_path, device_map)
+        else:
+            self.model = Qwen3_5Model.from_pretrained(
+                model_path,
+                dtype=torch.bfloat16,
+                attn_implementation="sdpa",
+                local_files_only=True,
+                device_map=device_map,
+            )
         text = self.model.config.text_config
         if text.num_hidden_layers != NUM_LAYERS or text.hidden_size != FEATURE_DIM:
             raise ValueError("the text encoder must be Qwen3.5-27B: 64 decoder layers of width 5120")
         self.model = self.model.eval().requires_grad_(False)
+        if transient:
+            return
         self._home = {name: t.device for name, t in self._tensors()}
         self._host = self._pin()
         torch.cuda.empty_cache()
@@ -159,11 +170,15 @@ class JointTextEncoder:
         return host
 
     def _to_device(self) -> None:
+        if self.transient:
+            return
         # Stream-ordered before the forward, and the host side is never written: no sync needed.
         for name, t in self._tensors():
             t.data = self._host[name].to(self._home[name], non_blocking=True)
 
     def _to_host(self) -> None:
+        if self.transient:
+            return
         for name, t in self._tensors():
             t.data = self._host[name]
         torch.cuda.empty_cache()

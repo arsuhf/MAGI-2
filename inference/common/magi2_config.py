@@ -63,6 +63,9 @@ class MoEConfig(BaseModel):
     modality_specific_expert_intermediate_size: int = 2048
     # Width the hidden is projected to before the routed experts; None keeps hidden_size.
     split_merge_intermediate_size: Optional[int] = None
+    # How the routed experts are stored: bf16, or INT4 (RadixArk/MAGI-2-INT4), which runs in MXFP8 and needs
+    # evaluation_config.offload.
+    expert_weights: Literal["bf16", "int4"] = "bf16"
 
 
 class ModelConfig(BaseModel):
@@ -92,6 +95,8 @@ class ModelConfig(BaseModel):
     def _check_heads(self):
         if self.num_heads_q % self.num_heads_kv:
             raise ValueError(f"num_heads_q ({self.num_heads_q}) must be a multiple of num_heads_kv ({self.num_heads_kv})")
+        if self.moe_config.expert_weights == "int4" and self.expert_kernels != "sglang":
+            raise ValueError("INT4 experts are routed by SGLang's kernels: set expert_kernels to sglang")
         return self
 
 
@@ -130,6 +135,23 @@ class StepCacheConfig(BaseModel):
         return self
 
 
+class OffloadConfig(BaseModel):
+    """Running on one GPU with the experts streamed from disk and host memory (:mod:`inference.infra.offload`).
+    A slot holds the experts of one layer, 7.05 GB."""
+
+    enabled: bool = False
+    # Slots of page-locked host memory. ram_ring of them stream the layers that fit neither here nor on the GPU.
+    ram_layers: int = Field(25, ge=1)
+    ram_ring: int = Field(2, ge=1)
+    # Slots on the GPU, None for as many as the request leaves room for. gpu_ring of them stream the layers that do not
+    # stay there.
+    gpu_layers: Optional[int] = Field(None, ge=1)
+    gpu_ring: int = Field(2, ge=1)
+    io_threads: int = Field(8, ge=1)
+    # Read past the page cache, so that ram_layers is all the host memory the experts take.
+    direct_io: bool = True
+
+
 class EvaluationConfig(_PathsModel):
     vae_stride: Tuple[int, int, int] = (4, 16, 16)
     z_dim: int = 48
@@ -147,6 +169,8 @@ class EvaluationConfig(_PathsModel):
 
     # "wan": the Wan2.2 VAE's own decoder; "turbo": the distilled Turbo-VAED decoder, loaded only when chosen.
     video_decoder: Literal["turbo", "wan"] = "wan"
+
+    offload: OffloadConfig = Field(default_factory=OffloadConfig)
 
     model_path: str = "${MAGI2_CKPT_ROOT}/base"
     vae_model_path: str = "${MAGI2_CKPT_ROOT}/vae/Wan2.2_VAE.pth"
@@ -173,6 +197,12 @@ class EvaluationConfig(_PathsModel):
 class Magi2Config(BaseModel):
     arch_config: ModelConfig = Field(default_factory=ModelConfig)
     evaluation_config: EvaluationConfig = Field(default_factory=EvaluationConfig)
+
+    @model_validator(mode="after")
+    def _check_offload(self):
+        if self.evaluation_config.offload.enabled != (self.arch_config.moe_config.expert_weights == "int4"):
+            raise ValueError("offload.enabled and moe_config.expert_weights int4 go together")
+        return self
 
 
 def load_config(config_path: str) -> Magi2Config:

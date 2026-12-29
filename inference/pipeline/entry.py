@@ -18,6 +18,9 @@
 
     # A batch, one model load
     torchrun --nproc_per_node=8 --module inference.pipeline.entry --samples assets/demo_samples.json --output output/
+
+    # One 96 GB GPU, the INT4 experts streamed from disk and host memory
+    python -m inference.pipeline.entry --config configs/magi2_1gpu.json --samples assets/demo_samples.json
 """
 
 import argparse
@@ -103,6 +106,7 @@ def main():
         ec.step_cache = None
     pipeline = Magi2Pipeline(config, device)
 
+    work = []
     for idx, sample in enumerate(_samples(args)):
         prompt = _prompt(sample["prompt_file"]) if sample.get("prompt_file") else sample.get("prompt")
         if not prompt:
@@ -122,12 +126,17 @@ def main():
         if args.skip_existing and os.path.exists(output_path):
             print_rank_0(f"[magi2] sample {idx + 1} ({name}) exists, skipped")
             continue
+        work.append((idx, name, request, output_path))
+
+    pipeline.prepare([request for _, _, request, _ in work])
+    for idx, name, request, output_path in work:
         print_rank_0(
             f"[magi2] sample {idx + 1} ({name}): {request.resolution} {request.aspect_ratio} {request.fps:g} fps "
             f"{request.seconds:g}s"
         )
         pipeline.run(request, output_path)
 
+    pipeline.close()
     if dist.is_initialized():
         dist.destroy_process_group()
 

@@ -7,6 +7,9 @@
 Every rank holds its share of the transformer and runs every denoising step. The Wan2.2 VAE is on every rank too, and
 splits each frame over them. Rank 0 alone holds the text encoder, the Turbo-VAED decoder and the audio VAE: it reads the
 request, broadcasts the conditions and the pixels to encode, and saves the result.
+
+With offloading (one GPU), the text encoder and the transformer take turns: :meth:`Magi2Pipeline.prepare` encodes the
+requests, then the transformer is loaded, with room for the longest of them.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Optional
 
 import numpy as np
@@ -86,6 +89,15 @@ class Request:
     aspect_ratio: str = "16:9"
     fps: float = 25.0
     seed: int = 42
+
+
+def _check(request: Request) -> None:
+    if request.resolution not in SIZES:
+        raise ValueError(f"resolution {request.resolution!r} not in {list(SIZES)}")
+    if request.aspect_ratio not in ASPECT_RATIOS:
+        raise ValueError(f"aspect ratio {request.aspect_ratio!r} not in {list(ASPECT_RATIOS)}")
+    if request.fps not in FRAME_RATES:
+        raise ValueError(f"fps {request.fps!r} not in {list(FRAME_RATES)}")
 
 
 # ---------------------------------------------------------------------------
@@ -215,22 +227,75 @@ def denoise(
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _Inputs:
+    """What the denoising needs from a request, encoded."""
+
+    text: torch.Tensor
+    ref_audios: list[torch.Tensor]
+    audio_parents: list[int]
+    first_frame: Optional[torch.Tensor]
+    ref_images: list[torch.Tensor]
+    ref_videos: list[torch.Tensor]
+
+    def to(self, device: torch.device | str) -> _Inputs:
+        def move(value):
+            if isinstance(value, list):
+                return [move(v) for v in value]
+            return value.to(device) if isinstance(value, torch.Tensor) else value
+
+        return _Inputs(*(move(getattr(self, f.name)) for f in fields(self)))
+
+
 class Magi2Pipeline:
     def __init__(self, config: Magi2Config, device: torch.device) -> None:
         ec = config.evaluation_config
         self.config, self.ec, self.device = config, ec, device
 
-        print_rank_0("[magi2] loading the transformer")
-        self.model = load_model(config.arch_config, ec.model_path, device)
+        self.model = None if ec.offload.enabled else self._load_model()
+        # Offloading: the requests to come and their inputs, by the id of the request.
+        self._prepared: dict[int, tuple[Request, _Inputs]] = {}
+        self._tokens = 0  # offloading: the longest sequence there is room for on the GPU
 
         self.vae = get_vae2_2(ec.vae_model_path, device, weight_dtype=torch.float16)
         if parallel.is_main():
-            self.text_encoder = JointTextEncoder(ec.txt_model_path, device)
+            self.text_encoder = None if ec.offload.enabled else JointTextEncoder(ec.txt_model_path, device)
             if ec.video_decoder == "turbo":
                 self.turbo_vae = get_turbo_vaed(ec.turbo_vae_model_path, device, torch.bfloat16)
             self.audio_vae = AudioVAE(ec.audio_vae_model_path, ec.audio_latent_stats_path, device)
         parallel.barrier()
         print_mem_info_rank_0("[magi2] models loaded")
+
+    def _load_model(self, tokens: int = 0) -> Magi2Transformer:
+        print_rank_0("[magi2] loading the transformer")
+        return load_model(self.config.arch_config, self.ec.model_path, self.device, self.ec.offload, tokens)
+
+    # Offloading: the text encoder first, then the transformer
+
+    def prepare(self, requests: list[Request]) -> None:
+        """Encode the inputs of ``requests`` in one go, before the transformer takes the memory. Without offloading there
+        is nothing to prepare."""
+        if not self.ec.offload.enabled or not requests:
+            return
+        for request in requests:
+            _check(request)
+        self.close()
+        self.text_encoder = JointTextEncoder(self.ec.txt_model_path, self.device, transient=True)
+        prepared = [self._inputs(request) for request in requests]
+        self.text_encoder = None
+        self._prepared = {id(request): (request, inputs.to("cpu")) for request, inputs in zip(requests, prepared)}
+        self._tokens = max(self._sequence(r, i.to(self.device)).valid for r, i in zip(requests, prepared))
+        del prepared
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    def close(self) -> None:
+        """Drop the transformer and stop the threads that stream its experts."""
+        if self.model is not None and self.model.streamer is not None:
+            self.model.streamer.close()
+        self.model = None
+        gc.collect()
+        torch.cuda.empty_cache()
 
     # Every rank: the Wan2.2 VAE's encoder
 
@@ -276,6 +341,48 @@ class Magi2Pipeline:
         }
         return cond, images, videos
 
+    def _inputs(self, request: Request) -> _Inputs:
+        """The encoded conditions of a request, on every rank."""
+        dev, main = self.device, parallel.is_main()
+        width, height = SIZES[request.resolution][request.aspect_ratio]
+        cond, images, videos = self._encode_conditions(request) if main else (None, None, None)
+        cond = parallel.broadcast_object(cond)
+
+        first_frame = None
+        if request.image is not None:
+            first_frame = self._encode_pixels(self._image_pixels(request.image, width, height) if main else None)
+        ref_images = [
+            self._encode_pixels(_vae_input(prepare_reference_image(images[i]), dev) if main else None)
+            for i in range(cond["num_images"])
+        ]
+        ref_videos = [
+            self._encode_pixels(_vae_input(prepare_reference_video(videos[i]), dev) if main else None)
+            for i in range(cond["num_videos"])
+        ]
+        return _Inputs(cond["text"], cond["ref_audios"], cond["audio_parents"], first_frame, ref_images, ref_videos)
+
+    def _sequence(self, request: Request, inputs: _Inputs) -> Sequence:
+        """The rows of a request; ``inputs`` on the GPU."""
+        ec = self.ec
+        width, height = SIZES[request.resolution][request.aspect_ratio]
+        T, A = latent_lengths(request.seconds, request.fps, ec.vae_stride[0])
+        refs = References(
+            audios=inputs.ref_audios,
+            images=inputs.ref_images,
+            videos=inputs.ref_videos,
+            audio_parents=inputs.audio_parents,
+        )
+        return Sequence(
+            ec.data_proxy_config,
+            grid=(T, height // ec.vae_stride[1], width // ec.vae_stride[2]),
+            fps=request.fps,
+            stride=ec.vae_stride[0],
+            audio_len=A,
+            text=inputs.text,
+            refs=refs,
+            device=self.device,
+        )
+
     # Decoders
 
     @torch.no_grad()
@@ -309,12 +416,7 @@ class Magi2Pipeline:
     def generate(self, request: Request) -> Optional[tuple[np.ndarray, np.ndarray]]:
         """Run one request on every rank. Rank 0 returns (frames [T, H, W, 3] uint8 at ``request.fps``, audio
         [S, 2]); the other ranks return None."""
-        if request.resolution not in SIZES:
-            raise ValueError(f"resolution {request.resolution!r} not in {list(SIZES)}")
-        if request.aspect_ratio not in ASPECT_RATIOS:
-            raise ValueError(f"aspect ratio {request.aspect_ratio!r} not in {list(ASPECT_RATIOS)}")
-        if request.fps not in FRAME_RATES:
-            raise ValueError(f"fps {request.fps!r} not in {list(FRAME_RATES)}")
+        _check(request)
         dev, ec = self.device, self.ec
         width, height = SIZES[request.resolution][request.aspect_ratio]
         T, A = latent_lengths(request.seconds, request.fps, ec.vae_stride[0])
@@ -322,53 +424,31 @@ class Magi2Pipeline:
             f"[magi2] {width}x{height} at {request.fps:g} fps, {T} video / {A} audio latents, seed {request.seed}"
         )
 
-        main = parallel.is_main()
-        cond, images, videos = self._encode_conditions(request) if main else (None, None, None)
-        cond = parallel.broadcast_object(cond)
-
-        first_frame = None
-        if request.image is not None:
-            first_frame = self._encode_pixels(self._image_pixels(request.image, width, height) if main else None)
-        ref_images = [
-            self._encode_pixels(_vae_input(prepare_reference_image(images[i]), dev) if main else None)
-            for i in range(cond["num_images"])
-        ]
-        ref_videos = [
-            self._encode_pixels(_vae_input(prepare_reference_video(videos[i]), dev) if main else None)
-            for i in range(cond["num_videos"])
-        ]
-
-        grid = (T, height // ec.vae_stride[1], width // ec.vae_stride[2])
-        refs = References(
-            audios=[t.to(dev) for t in cond["ref_audios"]],
-            images=ref_images,
-            videos=ref_videos,
-            audio_parents=cond["audio_parents"],
-        )
-        seq = Sequence(
-            ec.data_proxy_config,
-            grid=grid,
-            fps=request.fps,
-            stride=ec.vae_stride[0],
-            audio_len=A,
-            text=cond["text"].to(dev),
-            refs=refs,
-            device=dev,
-        )
+        if ec.offload.enabled:
+            if id(request) not in self._prepared:
+                self.prepare([request])
+            inputs = self._prepared.pop(id(request))[1].to(dev)
+            if self.model is None:
+                self.model = self._load_model(self._tokens)
+        else:
+            inputs = self._inputs(request).to(dev)
+        seq = self._sequence(request, inputs)
         print_rank_0(f"[magi2] {seq.valid} tokens")
         video, audio = denoise(
             self.model,
             seq,
-            video=sample_noise((1, ec.z_dim, *grid), seed=request.seed, stream="base_video", device=dev)[0],
+            video=sample_noise((1, ec.z_dim, *seq.grid), seed=request.seed, stream="base_video", device=dev)[0],
             audio=sample_noise((1, A, 64), seed=request.seed, stream="base_audio", device=dev)[0],
-            first_frame=first_frame,
+            first_frame=inputs.first_frame,
             steps=ec.num_inference_steps,
             video_shift=ec.shift,
             audio_shift=ec.audio_shift,
             step_cache=ec.step_cache,
         )
-        del seq
+        del seq, inputs
         print_mem_info_rank_0("[magi2] denoising done")
+        if self.model.streamer is not None:
+            print_rank_0(f"[offload] {self.model.streamer.report()}")
 
         frames = self._decode_video(video, tail_frames(request.fps))
         if frames is None:
