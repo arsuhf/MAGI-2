@@ -11,6 +11,8 @@
     "intermediate_size": 16384,
     "mm_layers": [0, 1, 38, 39],
     "use_multimodal_rope": true,
+    "mxfp8_attention": "deco",
+    "expert_kernels": "sglang",
     "mhc_config": {
       "num_stream": 4
     },
@@ -32,6 +34,11 @@
     "num_inference_steps": 16,
     "shift": 7.0,
     "audio_shift": 3.0,
+    "step_cache": {
+      "steps": [6, 7, 8, 10, 11, 13],
+      "video_ahead": [0.04, 0.07, 0.09, 0.03, 0.07, 0.16],
+      "audio_ahead": [0.25, 0.34, 0.39, 0.14, 0.26, 0.39]
+    },
     "data_proxy_config": {
       "time_channel_dim": 64,
       "audio_latent_fps": 43.066,

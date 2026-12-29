@@ -56,6 +56,7 @@ def parse_args():
     p.add_argument("--seconds", type=float, default=10.0)
     p.add_argument("--seed", type=int, help="Default: the config's (42).")
     p.add_argument("--video-decoder", choices=["turbo", "wan"], help="Default: the config's (wan).")
+    p.add_argument("--all-steps", action="store_true", help="Run every denoising step, whatever the config's step_cache.")
     p.add_argument("--output", default="output", help="Output directory.")
     p.add_argument("--skip-existing", action="store_true", help="Skip samples whose mp4 exists (resume a batch).")
     return p.parse_args()
@@ -98,6 +99,8 @@ def main():
     ec = config.evaluation_config
     if args.video_decoder:
         ec.video_decoder = args.video_decoder
+    if args.all_steps:
+        ec.step_cache = None
     pipeline = Magi2Pipeline(config, device)
 
     for idx, sample in enumerate(_samples(args)):
